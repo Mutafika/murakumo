@@ -60,6 +60,11 @@ var<private> volume_reach: f32 = 1.0;
 var<private> seed: f32 = 0.0;
 const SEED_SPREAD: f32 = 97.0;
 
+// The mesh's own normal, and whether it is ground seen from just above.
+// Materials get a made-up normal on such ground (see fs_main).
+var<private> mesh_normal: vec3<f32>;
+var<private> is_landscape: bool = false;
+
 // Screen position of the pixel being shaded.
 var<private> pixel: vec2<f32>;
 
@@ -440,6 +445,15 @@ fn resolve_volume(light: vec3<f32>, alpha: f32) -> vec4<f32> {
 // Where the light on smoke and blood comes from (they don't use the scene's
 // lights): behind the viewer's right shoulder, high up.
 const SUN_DIR: vec3<f32> = vec3<f32>(0.4494, 0.7990, 0.3995);
+
+/// Light on a puff of smoke or dust at height `y`, with `shade` of the same
+/// stuff between it and the sun. It bounces around in there, so it never goes
+/// black; the sky reaches the top better than the underside.
+fn puff_light(shade: f32, y: f32) -> vec3<f32> {
+    let sun = vec3<f32>(0.92, 0.89, 0.84);
+    let sky = vec3<f32>(0.16, 0.19, 0.25);
+    return sun * mix(0.10, 0.62, exp(-shade)) + sky * (0.75 + 0.35 * y);
+}
 
 /// Where a ray enters (x) and leaves (y) a sphere of radius `r` at the origin.
 /// x is 0 when the eye is inside; y <= x on a miss.
@@ -826,18 +840,71 @@ fn mat_grid(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
 
 // ── 4: Water ──
 
-fn wave_height(p: vec2<f32>, t: f32) -> f32 {
-    var height = 0.0; var amp = 0.5; var freq = 3.0; var pos = p;
-    for (var i = 0; i < 4; i++) {
-        let w1 = sin(pos.x * freq + t * 1.3) * amp;
-        let w2 = sin(pos.y * freq * 0.8 + t * 0.9 + 2.1) * amp * 0.7;
-        let w3 = sin((pos.x + pos.y) * freq * 0.6 + t * 1.1 + 4.3) * amp * 0.5;
-        height += w1 + w2 + w3;
-        amp *= 0.5; freq *= 2.0;
-        let c = cos(0.5); let s = sin(0.5);
-        pos = vec2<f32>(pos.x * c - pos.y * s, pos.x * s + pos.y * c);
+// Pure sea water, measured (per metre): red is gone within metres, blue goes on.
+const WATER_ABSORB: vec3<f32> = vec3<f32>(0.45, 0.064, 0.0145);
+const WATER_INDEX: f32 = 1.333;
+const WATER_F0: f32 = 0.02;     // reflectance head on, from the index
+const WATER_WAVES: i32 = 14;
+
+struct WaterSurface {
+    normal: vec3<f32>,
+    height: f32,        // -1..1
+    slope_var: f32,     // variance of the slopes too fine to draw
+};
+
+/// Waves over any surface: each is a plane wave through space, and the surface
+/// feels its slope along itself. Long ones outrun short ones, as in deep water.
+/// `footprint` = the size of a pixel on the surface.
+fn water_surface(p: vec3<f32>, n: vec3<f32>, t: f32, amp: f32, freq: f32, footprint: f32) -> WaterSurface {
+    var w: WaterSurface;
+    var slope = vec3<f32>(0.0);
+    var k = 2.2 * freq;
+    var steep = 0.060 * amp;
+    var total = 0.0;
+    for (var i = 0; i < WATER_WAVES; i++) {
+        let f = f32(i);
+        // Mostly downwind, fanning out for the shorter waves
+        let veer = (hash11(f * 3.17 + 0.7) - 0.5) * mix(1.6, 4.4, f / f32(WATER_WAVES));
+        let lift = (hash11(f * 5.31 + 2.3) - 0.5) * 1.3;
+        let dir = normalize(vec3<f32>(cos(veer + 0.6), lift, sin(veer + 0.6)));
+        let phase = k * dot(dir, p) - sqrt(k * 2.4) * t + hash11(f * 7.7) * TAU;
+        let keep = smoothstep(2.0, 5.0, TAU / (k * max(footprint, 1e-5)));
+        slope -= dir * steep * keep * sin(phase);
+        w.slope_var += steep * steep * 0.5 * (1.0 - keep * keep);
+        w.height += cos(phase) / k;
+        total += 1.0 / k;
+        k *= 1.36;
+        steep *= 0.985;
     }
-    return height;
+    w.height /= total;
+    w.normal = normalize(n - (slope - n * dot(slope, n)));
+    // Ripples nobody drew, but the sun's glitter shows them
+    w.slope_var += 0.0016 + 0.0010 * amp * amp;
+    return w;
+}
+
+/// Towards the scene's main light if it is a directional one.
+fn main_light_dir() -> vec3<f32> {
+    let light = light_data.lights[0].direction_or_position_and_type;
+    if light_data.ambient_and_count.a < 0.5 || light.w > 0.5 { return SUN_DIR; }
+    return normalize(light.xyz);
+}
+
+/// The sky water mirrors: pale at the horizon, deep overhead.
+fn water_sky(dir: vec3<f32>) -> vec3<f32> {
+    let up = max(dir.y, 0.0);
+    let sky = mix(vec3<f32>(0.62, 0.74, 0.86), vec3<f32>(0.10, 0.24, 0.52), pow(up, 0.45));
+    return mix(sky, vec3<f32>(0.05, 0.10, 0.14), smoothstep(0.02, -0.35, dir.y));
+}
+
+/// The sun off countless facets, spread by the slopes too fine to draw (Beckmann).
+fn water_glitter(n: vec3<f32>, v: vec3<f32>, sun_dir: vec3<f32>, slope_var: f32) -> f32 {
+    let h = normalize(sun_dir + v);
+    let c = max(dot(n, h), 1e-3);
+    let tan2 = (1.0 - c * c) / (c * c);
+    let spread = exp(-tan2 / slope_var) / (PI * slope_var * c * c * c * c);
+    let fres = WATER_F0 + (1.0 - WATER_F0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    return fres * spread / (4.0 * max(dot(n, v), 0.15)) * smoothstep(0.0, 0.2, dot(n, sun_dir));
 }
 
 fn water_caustics(p: vec2<f32>, t: f32) -> f32 {
@@ -853,7 +920,8 @@ fn water_caustics(p: vec2<f32>, t: f32) -> f32 {
     return pow(max((g1 + g2 + g3) / 3.0, 0.0), 2.0);
 }
 
-fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
+/// `local` / `local_eye` are in the object's own units, `wp` / `ep` in the world.
+fn mat_water(wp: vec3<f32>, ep: vec3<f32>, local: vec3<f32>, local_eye: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_wave_amp  = max(mp(4u, 0u), 0.0);
@@ -861,95 +929,79 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     let p_speed     = max(mp(4u, 2u), 0.0);
     let p_depth     = max(mp(4u, 3u), 0.0);
     let p_caustic   = max(mp(4u, 4u), 0.0);
+    let tt = t * p_speed;
+
+    let n = mesh_normal;
+    // Three shapes of water: a sea seen from just above it, a pond (a flat mesh,
+    // where the surface runs through the object's centre), and a ball.
+    let is_sea = is_landscape;
+    let is_pond = !is_sea && dot(n, local) < 0.1;
+    let is_ball = !is_sea && !is_pond;
+    // Waves on a ball belong to the ball, however large it is drawn.
+    let p = select(local, wp, is_sea);
+    let away = length(select(local_eye - local, ep - wp, is_sea));
 
     let view_dir = normalize(ep - wp);
-    let tt = t * 0.5 * p_speed;
-    let is_flat = abs(n.y) > 0.9;
+    let footprint = away * pixel_angle / max(dot(n, view_dir), 0.12);
+    let waves = water_surface(p, n, tt, p_wave_amp * select(1.0, 0.45, is_pond), p_wave_freq * select(1.0, 2.0, !is_sea), footprint);
+    let n_dot_v = max(dot(waves.normal, view_dir), 0.0);
+    let fresnel = WATER_F0 + (1.0 - WATER_F0) * pow(1.0 - n_dot_v, 5.0);
 
-    // ── Wave coordinates ──
-    var wave_p: vec2<f32>;
-    if is_flat { wave_p = wp.xz * 0.6; } else { wave_p = n.xz * 2.0; }
+    // ── What the surface mirrors ──
+    let sun_dir = main_light_dir();
+    var mirrored = reflect(-view_dir, waves.normal);
+    // Waves hide the ones behind them: a rough surface mirrors the sky higher up
+    if !is_ball { mirrored.y = abs(mirrored.y) + sqrt(waves.slope_var) * 0.7; }
+    let sun = vec3<f32>(1.0, 0.93, 0.82);
+    let glitter = min(water_glitter(waves.normal, view_dir, sun_dir, waves.slope_var) * 2.4, 6.0);
 
-    // ── Subtle wave normals ──
-    let eps = 0.01;
-    let height_p = wave_p * p_wave_freq;
-    let height_amp = 0.25 * p_wave_amp;
-    let h_c = wave_height(height_p, tt) * height_amp;
-    let h_r = wave_height(height_p + vec2(eps, 0.0), tt) * height_amp;
-    let h_u = wave_height(height_p + vec2(0.0, eps), tt) * height_amp;
-    let wave_n = normalize(vec3<f32>((h_c - h_r) / eps * 0.12, 1.0, (h_c - h_u) / eps * 0.12));
-
-    var perturbed_n: vec3<f32>;
-    if is_flat { perturbed_n = wave_n; }
-    else {
-        let tng = normalize(cross(vec3(0.0, 1.0, 0.0), n));
-        perturbed_n = normalize(tng * wave_n.x + n * wave_n.y + cross(n, tng) * wave_n.z);
+    // ── What comes back out of the water ──
+    // Metres the light has travelled: down into it and back up to the eye
+    var metres = 7.0;
+    var shore = 1.0;
+    if is_pond {
+        let to_shore = clamp(1.0 - length(local.xz) / 1.4, 0.0, 1.0);
+        shore = to_shore * to_shore;
+        metres = shore * 14.0;
+    } else if is_ball {
+        metres = 2.0 + 5.0 * max(dot(n, view_dir), 0.0);
+    }
+    metres *= p_depth;
+    let left = exp(-WATER_ABSORB * metres);
+    let daylight = 0.45 + 0.55 * max(dot(n, sun_dir), 0.0);
+    // The water's own light: what tiny particles send back, blue-green once the
+    // red is gone. Crests are thin, and the sun shines through them.
+    let crest = clamp(waves.height * 1.4 + 0.25, 0.0, 1.0);
+    let murk = 1.0 - exp(-metres * 0.16);
+    var body = vec3<f32>(0.055, 0.125, 0.135) * left * murk * daylight;
+    body += vec3<f32>(0.02, 0.20, 0.17) * left * crest * crest * murk * pow(1.0 - abs(dot(n, view_dir)), 1.5) * 0.7;
+    let ripples = water_caustics(p.xz * 1.6 + p.y * 0.7 + waves.normal.xz * 0.2, tt * 0.7) * p_caustic;
+    if is_pond {
+        let bend = waves.normal.xz * 0.05 * shore;
+        let bed = eval_rock_unbumped(normalize(vec3<f32>((wp.xz + bend) * 0.3, 0.5)), 3.0);
+        body += bed.albedo * left * exp(-metres * 0.12) * (0.8 + 1.8 * ripples * smoothstep(0.0, 0.05, shore));
+    } else {
+        body *= 1.0 + 0.8 * ripples;
+    }
+    if is_ball {
+        // A ball of water is a lens: it shows what is behind it upside down,
+        // sky below and ground above.
+        let inside = refract(-view_dir, waves.normal, 1.0 / WATER_INDEX);
+        let exit = normalize(local - inside * 2.0 * dot(local, inside));
+        var beyond = refract(inside, -exit, WATER_INDEX);
+        if dot(beyond, beyond) < 0.5 { beyond = reflect(inside, -exit); }
+        let focus = pow(max(dot(beyond, sun_dir), 0.0), 24.0);
+        body = body * 0.7 + (water_sky(beyond) * 0.34 + sun * focus * 0.9) * left * (0.85 + 0.6 * ripples);
     }
 
-    let n_dot_v = max(dot(perturbed_n, view_dir), 0.0);
-    let fresnel = pow(1.0 - n_dot_v, 5.0) * 0.65 + 0.04;
-
-    // ── Depth ──
-    var depth: f32;
-    if is_flat {
-        let pc = vec2<f32>(0.4, 0.2);
-        let et = clamp(length(wp.xz - pc) / 1.4, 0.0, 1.0);
-        depth = (1.0 - et) * (1.0 - et);
-    } else { depth = 0.5; }
-    let shore_depth = depth; // geometric depth — the edge fade must not move with the slider
-    depth *= p_depth;
-
-    // ── Bottom visible through water (eval rock beneath) ──
-    let refr_off = perturbed_n.xz * 0.04 * depth;
-    var bottom_coord: vec3<f32>;
-    if is_flat {
-        bottom_coord = normalize(vec3((wp.x + refr_off.x) * 0.3, (wp.z + refr_off.y) * 0.3, 0.5));
-    } else { bottom_coord = n; }
-    let bottom = eval_rock_unbumped(bottom_coord, 3.0);
-
-    // Beer's law absorption: red absorbed first, blue least
-    let absorption = exp(-depth * 3.0 * vec3<f32>(2.5, 0.8, 0.4));
-    let bottom_seen = bottom.albedo * absorption;
-
-    // Subtle caustics on the bottom
-    let c_uv = wave_p * 2.0 + perturbed_n.xz * 0.06;
-    let caustic = water_caustics(c_uv, tt) * 0.3 * max(1.0 - depth, 0.0) * p_caustic;
-    let bottom_lit = bottom_seen + vec3(caustic * 0.08, caustic * 0.15, caustic * 0.2);
-
-    // ── Sky reflection ──
-    let refl_dir = reflect(-view_dir, perturbed_n);
-    let sky_up = smoothstep(-0.1, 0.4, refl_dir.y);
-    let sky = mix(vec3<f32>(0.06, 0.1, 0.18), vec3<f32>(0.18, 0.3, 0.5), sky_up);
-
-    // ── Sun glint (sharp) ──
-    let light_dir = normalize(vec3<f32>(0.5, 0.8, 0.6));
-    let half_v = normalize(light_dir + view_dir);
-    let spec = pow(max(dot(perturbed_n, half_v), 0.0), 512.0);
-    let glint = vec3<f32>(1.0, 0.95, 0.88) * spec * 1.2;
-
-    // ── Compose: fresnel blends bottom vs sky ──
-    var color = mix(bottom_lit, sky, fresnel) + glint;
-
-    // Deep center gets a blue-green tint (volume of water)
-    let water_vol_tint = vec3<f32>(0.02, 0.06, 0.1) * depth;
-    color += water_vol_tint;
-
-    // ── Edge alpha ──
-    var alpha = 0.92;
-    if is_flat {
-        let pc = vec2<f32>(0.4, 0.2);
-        let ed = length(wp.xz - pc);
-        alpha = smoothstep(1.4, 1.2, ed); // fade at pond edge
-        alpha *= smoothstep(0.0, 0.1, shore_depth); // fade at very shallow shore
-    }
-
-    r.albedo = color;
-    r.emission = glint;
+    r.emission = mix(body, water_sky(mirrored) * 0.75, fresnel) + sun * glitter;
     r.metallic = 0.0;
     r.roughness = 0.02;
-    r.alpha = alpha;
-    r.normal = perturbed_n;
-    r.is_emissive_only = false;
+    r.alpha = mix(0.92, 1.0, fresnel);
+    // A pond thins out to nothing at its edge
+    if is_pond { r.alpha = smoothstep(0.0, 0.02, shore) * mix(0.9, 1.0, fresnel); }
+    r.normal = waves.normal;
+    r.is_emissive_only = true;
     return r;
 }
 
@@ -1139,9 +1191,6 @@ fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     if span.y <= span.x { return r; }
 
     let light_dir = SUN_DIR;
-    let sun = vec3<f32>(0.92, 0.89, 0.84);
-    let sky = vec3<f32>(0.16, 0.19, 0.25);
-
     let steps = 40;
     let step_size = (span.y - span.x) / f32(steps);
     let offset = pixel_dither();
@@ -1155,10 +1204,7 @@ fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
         // What the sun has to get through to reach this puff
         let shade = smoke_density(p + light_dir * 0.09, drift, p_detail, false) * 0.13
                   + smoke_density(p + light_dir * 0.27, drift, p_detail, false) * 0.26;
-        let sunlit = exp(-shade * p_density_s * 9.0);
-        // Light bounces around in thick smoke, so it never goes black; the sky
-        // reaches the top better than the underside.
-        let lit = sun * mix(0.10, 0.62, sunlit) + sky * (0.75 + 0.35 * p.y);
+        let lit = puff_light(shade * p_density_s * 9.0, p.y);
         let through = exp(-d * 11.0 * step_size);
         light += lit * (1.0 - through) * transmittance;
         transmittance *= through;
@@ -1871,7 +1917,11 @@ fn mat_rock(k: u32, wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> Mater
     let tint = hue_color(p_hue);
 
     r.albedo = mix(rock.albedo, rock.albedo * tint * 2.0, p_sat * 0.5);
-    r.emission = vec3(0.0);
+    // Open sky, coming from everywhere above and skimming off the edges: keeps
+    // the shape readable on the dark side and over a dark background.
+    let sky = vec3<f32>(0.16, 0.19, 0.25);
+    let edge = pow(1.0 - max(dot(n, normalize(ep - wp)), 0.0), 3.0);
+    r.emission = sky * (r.albedo * (0.7 + 0.5 * n.y) + 0.16 * edge);
     r.metallic = 0.0;
     r.roughness = rock.roughness;
     r.alpha = 1.0;
@@ -2153,47 +2203,65 @@ fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> Material
 
 // ── 19: Tornado (volumetric) ──
 
-fn tornado_density(p: vec3<f32>, t: f32) -> f32 {
-    let height = (p.y + 1.0) * 0.5; // 0=bottom, 1=top
-    let radial = length(vec2(p.x, p.z));
-    let angle_val = atan2(p.z, p.x);
 
-    // Funnel: wide at bottom (ground), narrow at top (cloud)
-    let funnel_r = mix(0.6, 0.06, pow(height, 1.5));
+const TORNADO_SPIN: f32 = 5.0;      // radians per second at speed 1
 
-    // Spiraling twist — increases with height
-    let twist_speed = t * 4.0;
-    let twist = angle_val + twist_speed + height * 12.0;
+struct Whirl {
+    funnel: f32,    // cloud water: the column and the cloud it hangs from
+    dust: f32,      // what it tears off the ground
+};
 
-    // Multiple spiral arms with noise
-    let arm1 = sin(twist * 2.0) * 0.5 + 0.5;
-    let arm2 = sin(twist * 3.0 + 2.0) * 0.5 + 0.5;
-    let spiral = max(arm1, arm2);
+/// The tornado at `p` (unit space, y = -1 on the ground). `fine` adds the small
+/// eddies; the shadow rays do without.
+fn tornado_field(p: vec3<f32>, t: f32, twist: f32, fine: bool) -> Whirl {
+    var w: Whirl;
+    let h = (p.y + 0.94) / 1.88;
+    if h <= -0.02 || h >= 1.0 { return w; }
 
-    // Distance from funnel wall
-    let wall_dist = abs(radial - funnel_r);
-    let wall_thick = 0.08 + spiral * 0.12;
-    let wall = exp(-wall_dist * wall_dist / (wall_thick * wall_thick));
+    // It hangs from the cloud and the foot wanders, dragging the column along.
+    let slack = 1.0 - h;
+    let axis = vec2<f32>(sin(t * 0.7 + h * 2.4), cos(t * 0.53 + h * 2.9 + 1.0)) * 0.15 * slack * h
+             + vec2<f32>(sin(t * 0.31), cos(t * 0.37)) * 0.10 * slack;
+    let off = p.xz - axis;
+    let radial = length(off);
 
-    // Inner debris/dust
-    let inner = smoothstep(funnel_r, funnel_r * 0.2, radial) * 0.3;
+    // Narrow at the ground, opening out into the cloud base
+    let width = 0.065 + 0.10 * h + 0.42 * pow(h, 5.0);
+    // Turning as one, wound up along the height: streaks become helices.
+    let turn = t * TORNADO_SPIN + h * 7.0 * twist;
+    let cs = cos(turn); let sn = sin(turn);
+    let spun = vec2<f32>(off.x * cs - off.y * sn, off.x * sn + off.y * cs);
 
-    // Rising debris noise
-    let debris = simplex3d(vec3(p.x * 5.0, p.y * 3.0 - t * 3.0, p.z * 5.0)) * 0.5 + 0.5;
-    let debris2 = simplex3d(vec3(p.x * 10.0, p.y * 6.0 - t * 5.0, p.z * 10.0)) * 0.3;
+    if radial < width * 1.9 {
+        let q = vec3<f32>(spun.x / width, h * 5.0 - t * 0.9, spun.y / width);
+        let n1 = simplex3d(q * vec3<f32>(0.9, 0.55, 0.9));
+        var rough = n1 * 0.30;
+        if fine {
+            rough += simplex3d(q * vec3<f32>(2.1, 0.9, 2.1) + n1 * 0.5 + 3.7) * 0.20;
+            rough += simplex3d(q * vec3<f32>(4.6, 1.9, 4.6) + 8.1) * 0.10;
+        }
+        let edge = 1.0 - radial / width + rough * mix(0.75, 1.5, h);
+        // The cloud base has no rim: it fades out before the mesh ends.
+        let ends = smoothstep(1.0, 0.86, h) * smoothstep(1.0, 0.80, length(p)) * smoothstep(-0.02, 0.05, h);
+        w.funnel = smoothstep(0.0, mix(0.25, 0.8, h * h), edge) * ends;
+    }
 
-    // Edge noise to break up the shape
-    let edge_noise = simplex3d(vec3(p.x * 3.0, p.y * 2.0 - t * 2.0, p.z * 3.0)) * 0.15;
-
-    let shape = smoothstep(-0.05, 0.08, height) * smoothstep(1.05, 0.85, height);
-    let density = (wall + inner) * (debris + 0.4 + debris2) * shape;
-
-    return max(density + edge_noise - 0.1, 0.0) * 2.0;
+    // Dust thrown out and up around the foot, falling behind the spin
+    let low = h / 0.30;
+    if low < 1.3 && radial < 0.62 {
+        let lag = t * TORNADO_SPIN * 0.45 - radial * 5.0;
+        let dc = cos(lag); let ds = sin(lag);
+        let q = vec3<f32>(off.x * dc - off.y * ds, h * 1.7 - t * 0.25, off.x * ds + off.y * dc);
+        var puffs = simplex3d(q * 3.6) * 0.6;
+        if fine { puffs += simplex3d(q * 8.4 + 5.1) * 0.3 + simplex3d(q * 18.0 + 2.2) * 0.12; }
+        let skirt = 1.0 - length(vec2<f32>((radial - 0.17) / 0.30, (low - 0.12) / 0.85));
+        w.dust = smoothstep(0.0, 0.7, skirt + puffs * 0.65) * smoothstep(-0.02, 0.03, h) * smoothstep(1.0, 0.90, length(p));
+    }
+    return w;
 }
 
 fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
-    // Tunable params
+    var r = empty_volume(n);
     let p_speed      = max(mp(19u, 0u), 0.0);
     let p_density_s  = max(mp(19u, 1u), 0.0);
     let p_twist      = max(mp(19u, 2u), 0.1);
@@ -2202,44 +2270,34 @@ fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialRe
 
     let view_dir = normalize(wp - ep);
     let span = march_span(ep, view_dir, 1.0);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let steps = 32;
-    let step_size = (t_far - t_near) / f32(steps);
+    if span.y <= span.x { return r; }
+
+    let cloud_col = vec3<f32>(0.60, 0.63, 0.68);
+    let dust_col = vec3<f32>(0.62, 0.47, 0.32);
+
+    let steps = 56;
+    let step_size = (span.y - span.x) / f32(steps);
+    let offset = pixel_dither();
     var transmittance = 1.0;
-    var accum = vec3<f32>(0.0);
-    let light_dir = normalize(vec3<f32>(0.3, 1.0, 0.5));
-    let dust_col = vec3<f32>(0.35, 0.3, 0.25);
-    let dark_col = vec3<f32>(0.15, 0.12, 0.1);
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = ep + view_dir * (span.x + (f32(i) + offset) * step_size);
+        let whirl = tornado_field(p, ts, p_twist, true);
+        let d = (whirl.funnel * 1.5 + whirl.dust * 0.6) * p_density_s;
+        if d <= 0.004 { continue; }
 
-    for (var i = 0; i < 32; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        var local = ep + view_dir * ray_t;
-        // Twist horizontally to vary spiral tightness
-        let twist_a = local.y * p_twist * 1.5;
-        let cs = cos(twist_a); let sn = sin(twist_a);
-        local = vec3<f32>(local.x * cs - local.z * sn, local.y, local.x * sn + local.z * cs);
-
-        let d = tornado_density(local, ts) * p_density_s;
-        if d > 0.001 {
-            let ls = tornado_density(local + light_dir * 0.12, ts) * p_density_s;
-            let light_atten = exp(-ls * 2.0);
-            let lit = mix(dark_col, dust_col, light_atten);
-            accum += lit * d * step_size * transmittance * 4.0 * p_brightness;
-            transmittance *= exp(-d * 5.0 * step_size);
-        }
+        let toward_sun = tornado_field(p + SUN_DIR * 0.10, ts, p_twist, false);
+        let shade = (toward_sun.funnel * 1.5 + toward_sun.dust * 0.6) * p_density_s * 1.8;
+        let stuff = mix(cloud_col, dust_col, whirl.dust * 0.6 * p_density_s / d);
+        let through = exp(-d * 9.0 * step_size);
+        light += puff_light(shade, p.y) * stuff * (1.0 - through) * transmittance;
+        transmittance *= through;
         if transmittance < 0.02 { break; }
     }
 
-    r.albedo = vec3(0.0);
-    r.emission = accum;
-    r.metallic = 0.0;
+    r.emission = light * 0.62 * p_brightness;
     r.roughness = 0.7;
-    r.alpha = clamp((1.0 - transmittance) * 1.0, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    r.alpha = 1.0 - transmittance;
     return r;
 }
 
@@ -2387,10 +2445,10 @@ fn mat_slash(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) 
 // ── 24: Blood — jets that arc over and break into drops ──
 
 const BLOOD_JETS: i32 = 6;
-const BLOOD_LINKS: i32 = 8;     // straight pieces each jet's arc is made of
+const BLOOD_LINKS: i32 = 12;    // straight pieces each jet's arc is made of
 const BLOOD_DROPS: i32 = 14;    // loose drops around the jets
 const BLOOD_FLIGHT: f32 = 1.1;  // seconds a drop is followed
-const BLOOD_DRAG: f32 = 1.8;    // how quickly the air slows it, per second
+const BLOOD_DRAG: f32 = 3.4;    // how quickly the air slows it, per second
 
 /// How far something launched at speed 1 has got after `age` seconds.
 fn blood_travel(age: f32) -> f32 {
@@ -2437,7 +2495,7 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     let span = march_span(ep, view_dir, volume_reach);
     if span.y <= span.x { return r; }
 
-    let launch = p_speed * 3.2;
+    let launch = p_speed * 5.4;
     let pull = vec3<f32>(0.0, -p_gravity * 1.1, 0.0);
     let size = p_drop * 0.75 * sqrt(p_density);
     let cos_widest = cos(p_spread * 1.45);
@@ -2452,9 +2510,11 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
         let push = launch * mix(0.65, 1.15, hash11(key + 5.7));
 
         var tail = vec3<f32>(0.0);
+        var tail_age = 0.0;
         for (var i = 1; i <= BLOOD_LINKS; i++) {
-            // A drop `age` seconds out flies the way the wound pointed then
-            let age = oldest * f32(i) / f32(BLOOD_LINKS);
+            // A drop `age` seconds out flies the way the wound pointed then.
+            // It is fastest at first, so the pieces there are kept short.
+            let age = oldest * pow(f32(i) / f32(BLOOD_LINKS), 1.5);
             let left_at = t - age;
             let turn = around + 0.30 * sin(left_at * 6.0 + key);
             let tilt = clamp(up + 0.10 * sin(left_at * 8.3 + key * 2.0), -1.0, 1.0);
@@ -2463,7 +2523,7 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
             let near = ray_to_segment(ep, view_dir, tail, head);
             // The jet comes in beats, thins as it stretches and then beads up
-            let flown = oldest * (f32(i) - 1.0 + near.along) / f32(BLOOD_LINKS);
+            let flown = mix(tail_age, age, near.along);
             let moment = t - flown;
             let beat = 0.75 + 0.35 * sin(moment * p_speed * 9.0 + key);
             let beads = sin(moment * 46.0 + key * 3.0) * 0.6 + sin(moment * 71.0 + key) * 0.4;
@@ -2472,6 +2532,7 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
                 * mix(1.0 + 0.25 * beads, max(beads, 0.0) * 1.5, broken);
             splash = splash_piece(splash, ep, view_dir, tail, head, near, radius);
             tail = head;
+            tail_age = age;
         }
     }
 
@@ -2679,7 +2740,7 @@ fn dispatch_material(
         case 1u:  { mat = mat_glass(wp, wn, ep, t); }
         case 2u:  { mat = mat_portal(wp, wn, ep, t, uv); }
         case 3u:  { mat = mat_grid(wp, wn, ep, t, uv); }
-        case 4u:  { mat = mat_water(wp, wn, ep, t); }
+        case 4u:  { mat = mat_water(wp, ep, vol_wp, vol_ep, t); }
         case 5u:  { mat = mat_fire(vol_wp, wn, vol_ep, t); }
         case 6u:  { mat = mat_smoke(vol_wp, wn, vol_ep, t); }
         case 7u:  { mat = mat_aurora(wp, wn, ep, t, uv); }
@@ -2743,7 +2804,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let raw_normal = normalize(in.world_normal);
     let uv = in.uv;
 
-    let is_landscape = in.material.w > 0.5;
+    is_landscape = in.material.w > 0.5;
+    mesh_normal = raw_normal;
     var wn: vec3<f32>;
     if is_landscape {
         wn = normalize(vec3<f32>(wp.x * 0.3, wp.z * 0.3, wp.y * 0.3 + 0.5));

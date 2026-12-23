@@ -397,6 +397,38 @@ fn 種が違えば同じ時刻でも違う形になる() {
 }
 
 #[test]
+fn 竜巻は地面で細く雲へ向かって開く() {
+    let Some(mut m) = materials() else { return };
+    let img = m.draw(&[ball(material("Tornado"), 0.4, [1.0; 4])]);
+    // 高さ y で、 はっきり見える画素が横に何個並ぶか。
+    let width = |y: f32| {
+        let row = ((-y / 4.0 + 0.5) * N as f32) as usize;
+        img[row * N as usize..][..N as usize].iter().filter(|p| p[3] > 60).count()
+    };
+    let (waist, top) = (width(-0.15), width(0.7));
+    assert!(waist > 0 && waist * 2 < top, "腰 {waist} / 雲の下 {top}");
+}
+
+#[test]
+fn 水の玉は上から見ても欠けない() {
+    let Some(mut m) = materials() else { return };
+    // 平らな池は縁で消えるが、 球には縁が無い。 球のてっぺんは面が水平なので、
+    // 面の向きだけで池と見分けると、 原点から離れた球のてっぺんに穴が開く。
+    for x in [-1.5, 0.0, 1.5] {
+        let center = glam::vec3(x, 0.0, 0.0);
+        let eye = center + glam::vec3(0.0, 3.4, 0.5);
+        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
+        let view_proj = proj * glam::Mat4::look_at_rh(eye, center, glam::Vec3::Y);
+        let Materials { gpu, pass, .. } = &mut *m;
+        pass.update_camera(&gpu.queue, &camera_uniform(view_proj, eye), 0.0);
+        let mut b = ball(material("Water"), 0.4, [1.0; 4]);
+        b.model = glam::Mat4::from_translation(center).to_cols_array_2d();
+        let top = at(&m.draw(&[b]), 0.0, 0.0);
+        assert!(top[3] > 200, "x = {x}: {top:?}");
+    }
+}
+
+#[test]
 fn hue_は赤緑青の順に回る() {
     let Some(mut m) = materials() else { return };
     // Lightning は紫〜水色、 Blood は赤の周りだけを動かす別の目盛り。
@@ -489,6 +521,19 @@ fn 重なるほど明るくなる() {
     let triple = at(&gpu.sparks(0.0, &[one; 3]), 0.0, 0.0)[0];
     assert!(single > 0);
     assert!(triple as u32 >= single as u32 * 3 - 4, "1 枚 {single} → 3 枚 {triple}");
+}
+
+#[test]
+fn 暗い粒は芯まで色を保つ() {
+    let Some(gpu) = gpu() else { return };
+    // 赤に対する緑の割合。 明るい粒の芯は白く飛び、 暗い粒は赤いまま。
+    let green = |brightness: f32| {
+        let p = at(&gpu.sparks(0.0, &[Spark::dot([0.0; 3], 0.8, [1.0, 0.0, 0.0], brightness)]), 0.0, 0.0);
+        p[1] as f32 / p[0].max(1) as f32
+    };
+    let (dim, bright) = (green(0.1), green(1.0));
+    assert!(dim < 0.4, "暗い粒 {dim}");
+    assert!(bright > 0.5, "明るい粒 {bright}");
 }
 
 #[test]
