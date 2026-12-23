@@ -3,8 +3,8 @@
 //! シェーダは実行時まで検証されないので、 これが無いと wgpu / seimei を上げた時の
 //! 食い違いが「起動したら真っ黒」として出てくる。 GPU の無い環境では何もせず通す。
 
-use murakumo::{LayerInstance, MATERIAL_NAMES, MaterialDraw, MaterialPass, Spark, SparkPass};
-use std::sync::Arc;
+use murakumo::{LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, Spark, SparkPass};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const N: u32 = 128;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -119,37 +119,280 @@ fn lit(img: &[[u8; 4]]) -> usize {
 
 const DIM_RED: [f32; 3] = [0.2, 0.0, 0.0];
 
-#[test]
-fn 全マテリアルが描ける() {
-    let Some(gpu) = gpu() else { return };
-    let mut renderer =
-        seimei::Renderer::new(gpu.device.clone(), gpu.queue.clone(), COLOR, N, N).expect("renderer");
-    renderer.add_mesh("sphere", &seimei::procedural::icosphere(1.0, 2), None);
-    let mut mat_pass = MaterialPass::new(&renderer);
-    mat_pass.update_lights(&gpu.queue, &seimei::LightUniform::default_lighting());
-    mat_pass.upload_params(&gpu.queue);
+/// マテリアルを描く一式。 pipeline の生成が重い (初回は数秒) ので、 全テストで 1 つを使い回す。
+struct Materials {
+    gpu: Gpu,
+    renderer: seimei::Renderer,
+    pass: MaterialPass,
+}
+
+fn materials() -> Option<std::sync::MutexGuard<'static, Materials>> {
+    static SHARED: LazyLock<Option<Mutex<Materials>>> = LazyLock::new(|| {
+        let gpu = gpu()?;
+        let mut renderer =
+            seimei::Renderer::new(gpu.device.clone(), gpu.queue.clone(), COLOR, N, N).expect("renderer");
+        renderer.add_mesh("sphere", &seimei::procedural::icosphere(1.0, 3), None);
+        let pass = MaterialPass::new(&renderer);
+        Some(Mutex::new(Materials { gpu, renderer, pass }))
+    });
+    let mut shared = SHARED.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+    // 前のテストの設定を引き継がない。
+    let Materials { gpu, pass, .. } = &mut *shared;
+    pass.update_lights(&gpu.queue, &seimei::LightUniform::default_lighting());
+    (0..MATERIAL_COUNT).for_each(|k| pass.reset_params(k));
+    pass.upload_params(&gpu.queue);
+    reset_view(gpu, pass, 0.0);
+    Some(shared)
+}
+
+/// `coverage` を決めて、 いつものカメラに戻す。
+fn reset_view(gpu: &Gpu, pass: &mut MaterialPass, coverage: f32) {
     let (view_proj, eye) = camera();
-    let cam = seimei::CameraUniform {
+    pass.set_coverage(coverage);
+    pass.update_camera(&gpu.queue, &camera_uniform(view_proj, eye), 0.0);
+}
+
+fn camera_uniform(view_proj: glam::Mat4, eye: glam::Vec3) -> seimei::CameraUniform {
+    seimei::CameraUniform {
         view_proj: view_proj.to_cols_array_2d(),
         position: [eye.x, eye.y, eye.z, 1.0],
         ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+/// `material_index` = `k`、 時刻 `age` 秒、 フォグなしの球。
+fn ball(k: usize, age: f32, color: [f32; 4]) -> seimei::InstanceData {
+    let mut instance = seimei::InstanceData::identity(color);
+    instance.material = [age, 0.4, k as f32, -1.0];
+    instance
+}
+
+impl Materials {
+    /// マテリアル共通のパラメータで描く。
+    fn draw(&mut self, balls: &[seimei::InstanceData]) -> Vec<[u8; 4]> {
+        self.draw_with(&balls.iter().map(|&b| (b, None)).collect::<Vec<_>>())
+    }
+
+    /// 1 個ずつ別のパラメータで描く。
+    fn draw_with(&mut self, balls: &[(seimei::InstanceData, Option<Params>)]) -> Vec<[u8; 4]> {
+        let Materials { gpu, renderer, pass } = self;
+        let mesh = renderer.get_mesh("sphere").expect("mesh");
+        let draws: Vec<_> = balls
+            .iter()
+            .map(|&(instance, params)| MaterialDraw {
+                material_index: instance.material[2] as usize,
+                mesh,
+                instance,
+                layer: LayerInstance::none(),
+                params,
+            })
+            .collect();
+        gpu.draw(|rp| pass.render(&gpu.device, &gpu.queue, rp, &draws))
+    }
+
+    /// マテリアル共通のパラメータを変える。
+    fn set_shared(&mut self, k: usize, params: Params) {
+        let Materials { gpu, pass, .. } = self;
+        pass.params_mut()[k] = params;
+        pass.upload_params(&gpu.queue);
+    }
+}
+
+type Params = [f32; murakumo::PARAMS_PER_MATERIAL];
+
+fn material(name: &str) -> usize {
+    MATERIAL_NAMES.iter().position(|&n| n == name).expect("マテリアル名")
+}
+
+/// 時間で出たり消えたりする物があるので、 どこかの時刻で見えればよい。
+const AGES: [f32; 3] = [0.15, 0.4, 0.8];
+
+#[test]
+fn 全マテリアルが描ける() {
+    let Some(mut m) = materials() else { return };
+    let blank: Vec<_> = (0..MATERIAL_COUNT)
+        .filter(|&k| AGES.iter().all(|&age| lit(&m.draw(&[ball(k, age, [1.0; 4])])) == 0))
+        .map(|k| MATERIAL_NAMES[k])
+        .collect();
+    assert!(blank.is_empty(), "何も描かれない: {blank:?}");
+}
+
+#[test]
+fn color_の_alpha_で光ごと消える() {
+    let Some(mut m) = materials() else { return };
+    // rgb に掛け忘れると、 消え際に光だけが残る。
+    for k in 0..MATERIAL_COUNT {
+        let full = m.draw(&[ball(k, 0.4, [1.0; 4])]);
+        let half = m.draw(&[ball(k, 0.4, [1.0, 1.0, 1.0, 0.5])]);
+        let off = |(f, h): (&[u8; 4], &[u8; 4])| (0..4).any(|c| (f[c] / 2).abs_diff(h[c]) > 1);
+        assert_eq!(full.iter().zip(&half).filter(|&p| off(p)).count(), 0, "{}: 半分にならない", MATERIAL_NAMES[k]);
+        let gone = m.draw(&[ball(k, 0.4, [1.0, 1.0, 1.0, 0.0])]);
+        assert!(gone.iter().all(|p| *p == [0; 4]), "{}: 消えきらない", MATERIAL_NAMES[k]);
+    }
+}
+
+#[test]
+fn 薄い発光が背景より暗くならない() {
+    let Some(mut m) = materials() else { return };
+    // 青白い稲妻を中間の灰色 (128) に重ねて、 青がどこも背景を下回らない。
+    // 発光に alpha を二重に掛けると、 にじみが黒い縁取りになる。
+    let bolt = m.draw(&[ball(material("Lightning"), 0.4, [1.0; 4])]);
+    let over_grey = |p: &[u8; 4]| p[2] as f32 + 128.0 * (1.0 - p[3] as f32 / 255.0);
+    let darkest = bolt.iter().map(over_grey).fold(f32::MAX, f32::min);
+    assert!(darkest > 126.0, "背景 128 に対して {darkest}");
+}
+
+#[test]
+fn 主光源が当たる() {
+    let Some(mut m) = materials() else { return };
+    // 環境光なし、 カメラ側からの平行光 1 つ。 影の既定値が「遮られている」だと真っ黒になる。
+    let mut lights = seimei::LightUniform::default_lighting();
+    lights.ambient_and_count = [0.0, 0.0, 0.0, 1.0];
+    lights.lights[0].direction_or_position_and_type = [0.0, 0.0, 1.0, 0.0];
+    let Materials { gpu, pass, .. } = &mut *m;
+    pass.update_lights(&gpu.queue, &lights);
+    let rock = m.draw(&[ball(material("Rock"), 0.4, [1.0; 4])]); // 自発光が無い物で見る
+    assert!(at(&rock, 0.0, 0.0)[0] > 40, "{:?}", at(&rock, 0.0, 0.0));
+}
+
+/// 単位球の中をレイマーチするマテリアル。
+const VOLUMES: [&str; 8] = ["Fire", "Smoke", "Lightning", "Cloud", "Explosion", "Tornado", "Blood", "Aura"];
+
+#[test]
+fn 体積は_mesh_の拡大縮小に付いてくる() {
+    let Some(mut m) = materials() else { return };
+    let (_, eye) = camera();
+    // 全体を s 倍してカメラも s 倍離せば、 同じ絵になる。 0.05 は hanabifx の最小半径。
+    let mut shot = |k, s: f32| {
+        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 1.0, 0.1 * s, 100.0 * s);
+        let view_proj = proj * glam::Mat4::look_at_rh(eye * s, glam::Vec3::ZERO, glam::Vec3::Y);
+        let Materials { gpu, pass, .. } = &mut *m;
+        pass.update_camera(&gpu.queue, &camera_uniform(view_proj, eye * s), 0.0);
+        let mut instance = ball(k, 0.4, [1.0; 4]);
+        instance.model = glam::Mat4::from_scale(glam::Vec3::splat(s)).to_cols_array_2d();
+        m.draw(&[instance])
     };
-    mat_pass.update_camera(&gpu.queue, &cam, 0.0);
-    let mesh = renderer.get_mesh("sphere").expect("mesh");
-    let mut blank = Vec::new();
-    for (k, name) in MATERIAL_NAMES.into_iter().enumerate() {
-        // 時間で出たり消えたりする物があるので、 どこかの時刻で見えればよい。
-        let visible = [0.15, 0.4, 0.8].into_iter().any(|age| {
-            let mut instance = seimei::InstanceData::identity([1.0; 4]);
-            instance.material = [age, 0.4, k as f32, -1.0];
-            let draws = [MaterialDraw { material_index: k, mesh, instance, layer: LayerInstance::none() }];
-            lit(&gpu.draw(|rp| mat_pass.render(&gpu.device, &gpu.queue, rp, &draws))) > 0
-        });
-        if !visible {
-            blank.push(name);
+    for name in VOLUMES {
+        let one = shot(material(name), 1.0);
+        for s in [0.05, 0.5, 4.0] {
+            let scaled = shot(material(name), s);
+            let off = one.iter().zip(&scaled).filter(|(a, b)| (0..4).any(|c| a[c].abs_diff(b[c]) > 8)).count();
+            // 輪郭の画素は丸め誤差で揺れるので、 少しだけ許す。
+            assert!(off * 100 < lit(&one).max(100), "{name} x{s}: {off} 画素が違う (見えている {} 画素)", lit(&one));
         }
     }
-    assert!(blank.is_empty(), "何も描かれない: {blank:?}");
+}
+
+#[test]
+fn 外へ広がる体積が_mesh_の輪郭で切れない() {
+    let Some(mut m) = materials() else { return };
+    // 半径 1 の mesh の輪郭より外 (画面の中心から測る) に描かれた画素の数。
+    let (view_proj, eye) = camera();
+    let edge = {
+        let half_angle = (1.0 / eye.length()).asin();
+        let tangent = eye.normalize() * half_angle.sin() + eye.any_orthonormal_vector() * half_angle.cos();
+        let p = view_proj.project_point3(tangent);
+        (p.x * p.x + p.y * p.y).sqrt() * N as f32 / 2.0
+    };
+    let mut outside = |name, slider: &str, value| {
+        let k = material(name);
+        let mut params = murakumo::default_values(k);
+        params[murakumo::material_params(k).iter().position(|p| p.name == slider).expect("slider")] = value;
+        let img = m.draw_with(&[(ball(k, 0.4, [1.0; 4]), Some(params))]);
+        let far = |i: usize| {
+            let (x, y) = ((i as u32 % N) as f32 + 0.5, (i as u32 / N) as f32 + 0.5);
+            (x - N as f32 / 2.0).hypot(y - N as f32 / 2.0) > edge + 2.0
+        };
+        img.iter().enumerate().filter(|&(i, p)| far(i) && p[3] > 8).count()
+    };
+    assert!(outside("Aura", "Radius", 1.5) > 50, "Aura");
+    assert!(outside("Blood", "Speed", 1.5) > 20, "Blood");
+    assert_eq!(outside("Fire", "Height", 1.0), 0, "広がらない物は mesh の中");
+}
+
+#[test]
+fn カメラが体積の中に入っても消えない() {
+    let Some(mut m) = materials() else { return };
+    let eye = glam::vec3(0.0, 0.1, 0.5);
+    let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0);
+    let view_proj = proj * glam::Mat4::look_at_rh(eye, glam::Vec3::ZERO, glam::Vec3::Y);
+    let Materials { gpu, pass, .. } = &mut *m;
+    pass.update_camera(&gpu.queue, &camera_uniform(view_proj, eye), 0.0);
+    let gone: Vec<_> = VOLUMES
+        .into_iter()
+        .filter(|name| AGES.iter().all(|&age| lit(&m.draw(&[ball(material(name), age, [1.0; 4])])) == 0))
+        .collect();
+    assert!(gone.is_empty(), "中から見えない: {gone:?}");
+}
+
+#[test]
+fn 半透明は渡した順によらず奥から描く() {
+    let Some(mut m) = materials() else { return };
+    let at_z = |z: f32, color| {
+        let mut b = ball(material("Cloud"), 0.4, color);
+        b.model = glam::Mat4::from_translation(glam::vec3(0.0, 0.0, z)).to_cols_array_2d();
+        b
+    };
+    let (near_red, far_blue) = (at_z(0.8, [1.0, 0.1, 0.1, 1.0]), at_z(-0.8, [0.1, 0.1, 1.0, 1.0]));
+    let img = m.draw(&[near_red, far_blue]);
+    assert!(img == m.draw(&[far_blue, near_red]), "渡した順で絵が変わる");
+    let [r, _, b, _] = at(&img, 0.0, 0.0);
+    assert!(r > b, "手前の赤が勝つ (r {r} / b {b})");
+}
+
+#[test]
+fn インスタンス別のパラメータは共通の設定と同じ絵になる() {
+    let Some(mut m) = materials() else { return };
+    for k in 0..MATERIAL_COUNT {
+        let mut custom = murakumo::default_values(k);
+        for (value, spec) in custom.iter_mut().zip(murakumo::material_params(k)) {
+            *value = spec.min + (spec.max - spec.min) * 0.7;
+        }
+        let own = m.draw_with(&[(ball(k, 0.4, [1.0; 4]), Some(custom))]);
+        m.set_shared(k, custom);
+        assert!(own == m.draw(&[ball(k, 0.4, [1.0; 4])]), "{}", MATERIAL_NAMES[k]);
+    }
+}
+
+#[test]
+fn 同じ炎を違う色で同時に出せる() {
+    let Some(mut m) = materials() else { return };
+    let fire = material("Fire");
+    let slot = murakumo::material_params(fire).iter().position(|p| p.name == "Hue").expect("Hue");
+    let flame = |x: f32, hue| {
+        let mut b = ball(fire, 0.4, [1.0; 4]);
+        b.model = glam::Mat4::from_translation(glam::vec3(x, 0.0, 0.0)).to_cols_array_2d();
+        let mut params = murakumo::default_values(fire);
+        params[slot] = hue;
+        (b, Some(params))
+    };
+    let img = m.draw_with(&[flame(-0.9, 0.0), flame(0.9, 0.66)]);
+    let ([r, _, b, _], [r2, _, b2, _]) = (at(&img, -0.9, 0.0), at(&img, 0.9, 0.0));
+    assert!(r > b && b2 > r2, "左 r{r} b{b} / 右 r{r2} b{b2}");
+}
+
+#[test]
+fn coverage_は光の色を変えずに下を隠す() {
+    let Some(mut m) = materials() else { return };
+    for name in ["Bubble", "Glass", "Lightning", "Slash"] {
+        let k = material(name);
+        let mut shot = |coverage| {
+            let Materials { gpu, pass, .. } = &mut *m;
+            reset_view(gpu, pass, coverage);
+            m.draw(&[ball(k, AGES[0], [1.0; 4])]) // Slash は早く消える
+        };
+        let (thin, covered) = (shot(0.0), shot(1.0));
+        assert!(thin.iter().zip(&covered).all(|(a, b)| a[..3] == b[..3]), "{name}: 黒い背景での色が変わる");
+        // sRGB の値で合成する窓では rgb がこの分だけ明るくなる。 隠す量が足りないと白く飛ぶ。
+        let hidden = |p: &[u8; 4]| {
+            // どちらも 8bit に丸めた後の値なので、 丸める前にあり得た下限どうしで比べる。
+            let brightest = (p[..3].iter().copied().max().unwrap_or(0) as f32 - 0.5).max(0.0) / 255.0;
+            (p[3] as f32 + 0.5) / 255.0 >= brightest.powf(1.0 / 2.2)
+        };
+        let short: Vec<_> = covered.iter().filter(|p| !hidden(p)).take(5).collect();
+        assert!(short.is_empty(), "{name}: 隠す量が足りない {short:?}");
+        assert!(!thin.iter().all(hidden), "{name}: 元から足りているなら、 この確認に意味がない");
+    }
 }
 
 #[test]

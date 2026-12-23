@@ -6,12 +6,12 @@ publish = false
 
 [dependencies]
 murakumo = { path = "../murakumo" }
-sabitori = { git = "https://github.com/Mutafika/sabitori", version = "0.1" }
-sabitori-style = { git = "https://github.com/Mutafika/sabitori", version = "0.1" }
-sabitori-widgets = { git = "https://github.com/Mutafika/sabitori", version = "0.1" }
-sabitori-input = { git = "https://github.com/Mutafika/sabitori", version = "0.1" }
-seimei = { git = "https://github.com/Mutafika/seimei", version = "0.1", default-features = false }
-wgpu = { version = "24", features = ["webgl"] }
+sabitori = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
+sabitori-style = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
+sabitori-widgets = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
+sabitori-input = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
+seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.6.0", default-features = false }
+wgpu = { version = "30", features = ["webgl"] }
 glam = "0.29"
 bytemuck = { version = "1", features = ["derive"] }
 web-time = "1"

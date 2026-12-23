@@ -3,7 +3,7 @@ use sabitori::*;
 use sabitori_widgets::SliderState;
 use seimei::procedural;
 use seimei::quality::{MsaaSamples, QualityPreset, QualitySettings, ShadowQuality};
-use seimei::{CameraUniform, InstanceData, Light, LightUniform, Renderer};
+use seimei::{CameraUniform, InstanceData, Light, LightUniform, Renderer, MODEL_STANDARD};
 use murakumo::{
     MaterialPass, MaterialDraw, LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES,
     material_params, PARAMS_PER_MATERIAL,
@@ -110,8 +110,8 @@ impl BackgroundPass {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bg_pipeline_layout"),
-            bind_group_layouts: &[&camera_bgl, &lights_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&camera_bgl), Some(&lights_bgl)],
+            immediate_size: 0,
         });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -139,13 +139,13 @@ impl BackgroundPass {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -257,6 +257,14 @@ fn format_value(v: f32) -> String {
     } else {
         format!("{:>5.3}", v)
     }
+}
+
+/// `labeled_slider` のラベルを等幅にする (sabitori 0.12 から既定が等幅ではなくなった)。
+fn mono_label(mut row: Element) -> Element {
+    if let Some(label) = row.children.first_mut() {
+        label.style.monospace = true;
+    }
+    row
 }
 
 fn mesh_id_for_material(mat_idx: usize) -> &'static str {
@@ -371,6 +379,7 @@ fn build_instance(mat_idx: usize, time: f32) -> InstanceData {
         color: [1.0, 1.0, 1.0, 1.0],
         // material.z = kind (selects which procedural effect)
         material: [metallic, roughness, mat_idx as f32, 0.0],
+        model_id: MODEL_STANDARD,
     }
 }
 
@@ -461,17 +470,12 @@ fn detail_scale(index: usize) -> Vec3 {
     match index {
         // Landscape: huge sphere below camera
         _ if is_landscape_material(index) => Vec3::splat(20.0),
-        // Volumetric: large bounding spheres
-        5 => Vec3::new(2.0, 3.0, 2.0),    // Fire
-        6 => Vec3::new(2.5, 3.0, 2.5),    // Smoke
-        17 => Vec3::new(3.0, 2.0, 3.0),   // Cloud
-        18 => Vec3::new(2.5, 2.5, 2.5),   // Explosion
-        19 => Vec3::new(1.5, 3.5, 1.5),   // Tornado
-        14 => Vec3::new(2.0, 3.0, 2.0),   // Lightning — tall volumetric column
+        // Volumetric: the volume is as large as its mesh
+        5 | 6 | 14 | 17 | 18 | 19 | 24 | 26 => Vec3::splat(1.0),
         // Field: terrain already sized at 8.0, just scale 1:1
         FIELD_INDEX => Vec3::splat(1.0),
         // Surface materials: large sphere to fill view
-        10 | 15 | 16 | 20 | 21 | 24 => Vec3::splat(2.0),  // Blood is a wet sphere
+        10 | 15 | 16 | 20 | 21 => Vec3::splat(2.0),
         // Natural shapes
         0 | 1 | 9 | 12 => Vec3::splat(1.5), // Bubble, Glass, Crystal, Shield
         2 => Vec3::splat(2.0),             // Portal
@@ -480,7 +484,6 @@ fn detail_scale(index: usize) -> Vec3 {
         // New game effects
         23 => Vec3::new(3.0, 2.5, 3.0),    // Slash — large flat plane
         25 => Vec3::new(3.5, 1.0, 3.5),    // Summon — flat circle (kept thin in y)
-        26 => Vec3::splat(2.0),            // Aura — volumetric sphere
         _ => Vec3::splat(2.0),
     }
 }
@@ -857,6 +860,17 @@ impl DeclarativeApp for GalleryApp {
         (960.0, 640.0)
     }
 
+    /// 絵は `render_scene` が時刻で動かすので、毎フレーム描いてもらう
+    /// (sabitori は既定で、入力の無い間は描かない)。
+    fn is_animating(&self) -> bool {
+        true
+    }
+
+    /// カメラのドラッグでマテリアル名の文字が選択されないようにする。
+    fn text_selection_enabled(&self) -> bool {
+        false
+    }
+
     fn fonts(&self) -> Vec<Vec<u8>> {
         vec![
             include_bytes!("../../../../sabitori/assets/fonts/Hack-Regular.ttf").to_vec(),
@@ -1014,7 +1028,7 @@ impl DeclarativeApp for GalleryApp {
                                 text_color, track_color, fill_color, knob_color,
                             );
                             children.push(
-                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(r),
+                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(mono_label(r)),
                             );
                         }
                         DrawerRow::LayerCycle => {
@@ -1047,7 +1061,7 @@ impl DeclarativeApp for GalleryApp {
                                 text_color, track_color, fill_color, knob_color,
                             );
                             children.push(
-                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(r),
+                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(mono_label(r)),
                             );
                         }
                         DrawerRow::Secondary(k2, p) => {
@@ -1062,7 +1076,7 @@ impl DeclarativeApp for GalleryApp {
                                 dim_text, track_color, fill_color, knob_color,
                             );
                             children.push(
-                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(r),
+                                div().pos(row_x, row_y).w(Px(row_w)).h(Px(SLIDER_ROW_H)).child(mono_label(r)),
                             );
                         }
                     }
@@ -1334,6 +1348,7 @@ impl SceneApp for GalleryApp {
                 label: Some("bg_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: ctx.surface_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1352,6 +1367,7 @@ impl SceneApp for GalleryApp {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             pass.set_pipeline(&bg_pass.pipeline);
@@ -1373,6 +1389,8 @@ impl SceneApp for GalleryApp {
             position: [eye_pos[0], eye_pos[1], eye_pos[2], 1.0],
             clip_min: [0.0; 4],
             clip_max: [0.0; 4],
+            // seimei 0.6 で増えた欄 (フォグ・肌・FX 等)。murakumo の WGSL は読まない。
+            ..bytemuck::Zeroable::zeroed()
         };
         mat_pass.update_camera(&ctx.queue, &cam_uniform, self.time);
 
@@ -1446,8 +1464,10 @@ impl SceneApp for GalleryApp {
                         model: model.to_cols_array_2d(),
                         color: [1.0, 1.0, 1.0, 1.0],
                         material: [metallic, roughness, mat_kind, flat_flag],
+                        model_id: MODEL_STANDARD,
                     },
                     layer,
+                    params: None,
                 });
             }
 
@@ -1461,8 +1481,10 @@ impl SceneApp for GalleryApp {
                             model: Mat4::from_translation(Vec3::new(0.4, -0.02, 0.2)).to_cols_array_2d(),
                             color: [1.0, 1.0, 1.0, 1.0],
                             material: [0.0, 0.15, 4.0, 0.0],
+                            model_id: MODEL_STANDARD,
                         },
                         layer: LayerInstance::none(),
+                        params: None,
                     });
                 }
             }
@@ -1476,6 +1498,7 @@ impl SceneApp for GalleryApp {
                         mesh,
                         instance: build_instance(i, self.time),
                         layer: LayerInstance::none(),
+                        params: None,
                     });
                 }
             }
@@ -1488,6 +1511,7 @@ impl SceneApp for GalleryApp {
                 label: Some("pbr_material_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: ctx.surface_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1504,6 +1528,7 @@ impl SceneApp for GalleryApp {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             mat_pass.render(device, &ctx.queue, &mut pass, &draws);
@@ -1526,3 +1551,6 @@ fn build_light_uniform() -> LightUniform {
 fn main() {
     sabitori::run_scene(GalleryApp::new());
 }
+
+#[cfg(test)]
+mod tests;

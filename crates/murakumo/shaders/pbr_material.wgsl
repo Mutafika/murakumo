@@ -11,7 +11,7 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     position: vec4<f32>,   // xyz = eye position, w = time
-    clip_min: vec4<f32>,
+    screen: vec4<f32>,     // x = coverage (sits in seimei's clip_min, unused here)
     clip_max: vec4<f32>,
 };
 
@@ -45,9 +45,18 @@ struct MatParamsUniform {
 @group(1) @binding(1)
 var<uniform> mat_params: MatParamsUniform;
 
+// Params that came with this instance, set by fs_main. They stand in for the
+// uniform's values of `own_kind`; -1 = the instance brought none.
+var<private> own_kind: i32 = -1;
+var<private> own_params: array<vec4<f32>, 2>;
+
+// Radius of the volume being marched, with the mesh's own radius = 1.
+var<private> volume_reach: f32 = 1.0;
+
 /// Read the i-th parameter (0..8) for material kind k.
 fn mp(k: u32, i: u32) -> f32 {
-    let v = mat_params.values[k * 2u + (i / 4u)];
+    var v: vec4<f32>;
+    if i32(k) == own_kind { v = own_params[i / 4u]; } else { v = mat_params.values[k * 2u + (i / 4u)]; }
     let lane = i % 4u;
     if (lane == 0u) { return v.x; }
     if (lane == 1u) { return v.y; }
@@ -164,9 +173,12 @@ struct InstanceInput {
     // Secondary layer (gallery-only feature, fed via a second instance buffer):
     //   layer2.x = kind of secondary material (-1 = no layer)
     //   layer2.y = alpha mix (0..1)
-    //   layer2.z, .w reserved
+    //   layer2.z = 1 when `params_lo/hi` replace the uniform for the primary kind
+    //   layer2.w = how far the primary kind reaches, in units of the mesh
     // (11 belongs to seimei's InstanceData.model_id since 0.3)
     @location(12) layer2: vec4<f32>,
+    @location(13) params_lo: vec4<f32>,
+    @location(14) params_hi: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -178,6 +190,9 @@ struct VertexOutput {
     @location(4) material: vec4<f32>,
     @location(5) object_center: vec3<f32>,
     @location(6) layer2: vec4<f32>,
+    @location(7) object_radii: vec3<f32>,
+    @location(8) @interpolate(flat) params_lo: vec4<f32>,
+    @location(9) @interpolate(flat) params_hi: vec4<f32>,
 };
 
 // ════════════════════════════════════════════════════
@@ -194,7 +209,8 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     );
 
     var out: VertexOutput;
-    let world_pos = model_matrix * vec4<f32>(vertex.position, 1.0);
+    // Some volumes fly out past the mesh: widen it so the outline doesn't cut them.
+    let world_pos = model_matrix * vec4<f32>(vertex.position * instance.layer2.w, 1.0);
     out.clip_position = camera.view_proj * world_pos;
     out.world_position = world_pos.xyz;
 
@@ -209,12 +225,20 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     out.color = instance.color * vertex.vertex_color;
     out.material = instance.material;
     out.layer2 = instance.layer2;
+    out.params_lo = instance.params_lo;
+    out.params_hi = instance.params_hi;
     // Extract object center from model matrix (translation column)
     out.object_center = vec3<f32>(
         model_matrix[3].x,
         model_matrix[3].y,
         model_matrix[3].z,
     );
+    // Scale along each axis. Floored so a fully shrunk object stays finite.
+    out.object_radii = max(vec3<f32>(
+        length(model_matrix[0].xyz),
+        length(model_matrix[1].xyz),
+        length(model_matrix[2].xyz),
+    ), vec3<f32>(1e-4));
     return out;
 }
 
@@ -363,18 +387,69 @@ struct MaterialResult {
     alpha: f32,
     normal: vec3<f32>,     // possibly perturbed normal
     is_emissive_only: bool, // if true, skip PBR lighting (fire, neon, etc.)
+    // Ray-marched volumes: `emission` is light already weighted by how much of
+    // the pixel it covers. Multiplying it by alpha again would darken it.
+    is_premultiplied: bool,
 };
 
+/// Linear light → what the screen shows (tonemap + gamma).
+fn to_display(color: vec3<f32>) -> vec3<f32> {
+    return pow(aces_tonemap(color), vec3(1.0 / 2.2));
+}
+
+// A mid-grey backdrop, as shown on screen and as the linear light
+// `to_display` maps to it.
+const BACKDROP_DISPLAY: f32 = 0.5;
+const BACKDROP_LINEAR: f32 = 0.1513;
+
+/// Premultiplied output for a volume. Blending happens on display values, not
+/// on light, so no (rgb, alpha) is right over every backdrop. This pair matches
+/// `to_display(light + backdrop * (1 - alpha))` over black and over mid-grey.
+fn resolve_volume(light: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let over_black = to_display(light);
+    let over_grey = to_display(light + BACKDROP_LINEAR * (1.0 - alpha));
+    let through = dot(over_grey - over_black, vec3(1.0 / 3.0)) / BACKDROP_DISPLAY;
+    return vec4<f32>(over_black, clamp(1.0 - through, 0.0, 1.0));
+}
+
+/// Where a ray enters (x) and leaves (y) a sphere of radius `r` at the origin.
+/// x is 0 when the eye is inside; y <= x on a miss.
+fn march_span(eye: vec3<f32>, dir: vec3<f32>, r: f32) -> vec2<f32> {
+    let b = dot(eye, dir);
+    let closest = eye - dir * b;
+    let half_sq = r * r - dot(closest, closest);
+    if half_sq <= 0.0 { return vec2<f32>(0.0, 0.0); }
+    let half_len = sqrt(half_sq);
+    return vec2<f32>(max(-b - half_len, 0.0), -b + half_len);
+}
+
+/// What a volume returns for a ray that misses it.
+fn empty_volume(n: vec3<f32>) -> MaterialResult {
+    var r: MaterialResult;
+    r.normal = n;
+    r.is_emissive_only = true;
+    r.is_premultiplied = true;
+    return r;
+}
+
+/// Hide the backdrop at least in step with how bright the light looks. A
+/// transparent window is composited on sRGB-encoded values: rgb gets encoded and
+/// alpha doesn't, so without this, thin light adds up to white over a bright
+/// desktop. rgb is untouched, so nothing changes over black.
+fn cover_backdrop(color: vec4<f32>, coverage: f32) -> vec4<f32> {
+    let brightest = clamp(max(color.r, max(color.g, color.b)), 0.0, 1.0);
+    return vec4<f32>(color.rgb, max(color.a, pow(brightest, 1.0 / 2.2) * coverage));
+}
+
+/// Light the material and return a **premultiplied** display colour.
 fn apply_pbr_lighting(
     mat: MaterialResult,
     world_pos: vec3<f32>,
     eye_pos: vec3<f32>,
 ) -> vec4<f32> {
     if mat.is_emissive_only {
-        // Emissive-only materials: just tonemap and return
-        let mapped = aces_tonemap(mat.emission);
-        let gamma = pow(mapped, vec3(1.0 / 2.2));
-        return vec4<f32>(gamma, mat.alpha);
+        if mat.is_premultiplied { return resolve_volume(mat.emission, mat.alpha); }
+        return vec4<f32>(to_display(mat.emission) * mat.alpha, mat.alpha);
     }
 
     let n = mat.normal;
@@ -440,20 +515,19 @@ fn apply_pbr_lighting(
     }
 
     let color = ambient + lo + mat.emission;
-    let mapped = aces_tonemap(color);
-    let gamma = pow(mapped, vec3(1.0 / 2.2));
-    return vec4<f32>(gamma, mat.alpha);
+    return vec4<f32>(to_display(color) * mat.alpha, mat.alpha);
 }
 
 // ════════════════════════════════════════════════════
 //  Atmospheric fog
 // ════════════════════════════════════════════════════
 
-fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>, eye_pos: vec3<f32>) -> vec3<f32> {
+/// `color` is premultiplied by `alpha`, so the fog it fades into is too.
+fn apply_fog(color: vec3<f32>, alpha: f32, world_pos: vec3<f32>, eye_pos: vec3<f32>) -> vec3<f32> {
     let dist = length(world_pos - eye_pos);
     let fog_factor = exp(-dist * 0.08);
     let fog_color = vec3<f32>(0.01, 0.012, 0.03);
-    return mix(fog_color, color, fog_factor);
+    return mix(fog_color * alpha, color, fog_factor);
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -731,8 +805,15 @@ fn water_caustics(p: vec2<f32>, t: f32) -> f32 {
 
 fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
+    // Tunable params
+    let p_wave_amp  = max(mp(4u, 0u), 0.0);
+    let p_wave_freq = max(mp(4u, 1u), 0.0);
+    let p_speed     = max(mp(4u, 2u), 0.0);
+    let p_depth     = max(mp(4u, 3u), 0.0);
+    let p_caustic   = max(mp(4u, 4u), 0.0);
+
     let view_dir = normalize(ep - wp);
-    let tt = t * 0.5;
+    let tt = t * 0.5 * p_speed;
     let is_flat = abs(n.y) > 0.9;
 
     // ── Wave coordinates ──
@@ -741,9 +822,11 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
     // ── Subtle wave normals ──
     let eps = 0.01;
-    let h_c = wave_height(wave_p, tt) * 0.25;
-    let h_r = wave_height(wave_p + vec2(eps, 0.0), tt) * 0.25;
-    let h_u = wave_height(wave_p + vec2(0.0, eps), tt) * 0.25;
+    let height_p = wave_p * p_wave_freq;
+    let height_amp = 0.25 * p_wave_amp;
+    let h_c = wave_height(height_p, tt) * height_amp;
+    let h_r = wave_height(height_p + vec2(eps, 0.0), tt) * height_amp;
+    let h_u = wave_height(height_p + vec2(0.0, eps), tt) * height_amp;
     let wave_n = normalize(vec3<f32>((h_c - h_r) / eps * 0.12, 1.0, (h_c - h_u) / eps * 0.12));
 
     var perturbed_n: vec3<f32>;
@@ -763,6 +846,8 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
         let et = clamp(length(wp.xz - pc) / 1.4, 0.0, 1.0);
         depth = (1.0 - et) * (1.0 - et);
     } else { depth = 0.5; }
+    let shore_depth = depth; // geometric depth — the edge fade must not move with the slider
+    depth *= p_depth;
 
     // ── Bottom visible through water (eval rock beneath) ──
     let refr_off = perturbed_n.xz * 0.04 * depth;
@@ -770,7 +855,7 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     if is_flat {
         bottom_coord = normalize(vec3((wp.x + refr_off.x) * 0.3, (wp.z + refr_off.y) * 0.3, 0.5));
     } else { bottom_coord = n; }
-    let bottom = eval_rock(bottom_coord, 3.0);
+    let bottom = eval_rock_unbumped(bottom_coord, 3.0);
 
     // Beer's law absorption: red absorbed first, blue least
     let absorption = exp(-depth * 3.0 * vec3<f32>(2.5, 0.8, 0.4));
@@ -778,7 +863,7 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
     // Subtle caustics on the bottom
     let c_uv = wave_p * 2.0 + perturbed_n.xz * 0.06;
-    let caustic = water_caustics(c_uv, tt) * 0.3 * (1.0 - depth);
+    let caustic = water_caustics(c_uv, tt) * 0.3 * max(1.0 - depth, 0.0) * p_caustic;
     let bottom_lit = bottom_seen + vec3(caustic * 0.08, caustic * 0.15, caustic * 0.2);
 
     // ── Sky reflection ──
@@ -805,7 +890,7 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
         let pc = vec2<f32>(0.4, 0.2);
         let ed = length(wp.xz - pc);
         alpha = smoothstep(1.4, 1.2, ed); // fade at pond edge
-        alpha *= smoothstep(0.0, 0.1, depth); // fade at very shallow shore
+        alpha *= smoothstep(0.0, 0.1, shore_depth); // fade at very shallow shore
     }
 
     r.albedo = color;
@@ -822,6 +907,23 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
 // Fire density field (3D volume)
 fn fire_density(p: vec3<f32>, t: f32) -> f32 {
+    // Shape first: noise01 below never exceeds 1, so wherever `shape` is at or
+    // under the floor the density is exactly 0 and the 7 noise calls are waste.
+    let density_floor = 0.08;
+    let radial = length(vec2<f32>(p.x, p.z));
+    let height = (p.y + 1.0) * 0.5;
+    let vertical = smoothstep(-0.05, 0.15, height) * smoothstep(1.05, 0.5, height);
+    if vertical <= density_floor { return 0.0; }
+
+    // Boundary noise: distort the cone edge so it's ragged
+    let edge_noise = simplex3d(vec3<f32>(p.x * 4.0, p.y * 2.0 - t * 3.0, p.z * 4.0)) * 0.2
+                   + simplex3d(vec3<f32>(p.x * 8.0, p.y * 4.0 - t * 5.0, p.z * 8.0)) * 0.1;
+    // Kept positive: a negative radius flips the smoothstep below to 1 and leaves
+    // stray flames far outside the tip.
+    let cone_radius = max(mix(0.55, 0.05, height * height) + edge_noise, 0.001);
+    let shape = smoothstep(cone_radius, cone_radius * 0.15, radial) * vertical;
+    if shape <= density_floor { return 0.0; }
+
     // Fire rises: scroll Y upward
     let scroll = vec3<f32>(p.x, p.y - t * 1.8, p.z);
 
@@ -840,23 +942,10 @@ fn fire_density(p: vec3<f32>, t: f32) -> f32 {
     let n4 = simplex3d(warped * 18.0 + vec3<f32>(3.1, 6.4, 8.7)) * 0.08;
     let noise = n1 + n2 + n3 + n4;
 
-    // Shape: organic flame — noise distorts the boundary
-    let radial = length(vec2<f32>(p.x, p.z));
-    let height = (p.y + 1.0) * 0.5;
-
-    // Boundary noise: distort the cone edge so it's ragged
-    let edge_noise = simplex3d(vec3<f32>(p.x * 4.0, p.y * 2.0 - t * 3.0, p.z * 4.0)) * 0.2
-                   + simplex3d(vec3<f32>(p.x * 8.0, p.y * 4.0 - t * 5.0, p.z * 8.0)) * 0.1;
-    let cone_radius = mix(0.55, 0.05, height * height) + edge_noise;
-
-    let shape = smoothstep(cone_radius, cone_radius * 0.15, radial)
-              * smoothstep(-0.05, 0.15, height)
-              * smoothstep(1.05, 0.5, height);
-
-    return max((noise * 0.5 + 0.5) * shape - 0.08, 0.0) * 3.0;
+    return max((noise * 0.5 + 0.5) * shape - density_floor, 0.0) * 3.0;
 }
 
-fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_height_s   = max(mp(5u, 0u), 0.1);
@@ -876,21 +965,10 @@ fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
     let glow_col   = main_col * 0.25;
 
     let view_dir = normalize(wp - ep);
-    let sphere_radius = 1.0;
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - sphere_radius * sphere_radius;
-    let disc = b * b - c_val;
-
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.8; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let march_dist = t_far - t_near;
 
     let steps = 40;
@@ -900,10 +978,8 @@ fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
 
     for (var i = 0; i < 40; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let sample_world = ep + view_dir * ray_t;
         // Compress/extend the volume vertically based on height param
-        var local_pos = sample_world - obj_center;
-        local_pos = vec3<f32>(local_pos.x, local_pos.y / max(p_height_s, 0.1), local_pos.z);
+        let local_pos = (ep + view_dir * ray_t) / vec3<f32>(1.0, p_height_s, 1.0);
 
         let d = fire_density(local_pos, ts) * p_density_s;
         if d > 0.001 {
@@ -943,12 +1019,19 @@ fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
     r.alpha = clamp((1.0 - transmittance) * 1.2, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
 // ── 6: Smoke ──
 
 fn smoke_density(p: vec3<f32>, t: f32) -> f32 {
+    // Shape first — see fire_density
+    let density_floor = 0.1;
+    let radial = length(vec2<f32>(p.x, p.z));
+    let shape = smoothstep(0.8, 0.2, radial) * smoothstep(0.0, 0.15, p.y) * smoothstep(1.0, 0.7, p.y);
+    if shape <= density_floor { return 0.0; }
+
     let warp = vec3<f32>(
         simplex3d(p * 1.5 + vec3<f32>(t * 0.1, 0.0, 3.7)),
         simplex3d(p * 1.5 + vec3<f32>(0.0, t * 0.08, 7.3)),
@@ -957,12 +1040,10 @@ fn smoke_density(p: vec3<f32>, t: f32) -> f32 {
     let warped = p + warp * 0.4;
     let scroll = vec3<f32>(warped.x, warped.y - t * 0.6, warped.z);
     let nn = simplex3d_fbm(scroll * 2.5, 4) * 0.5 + 0.5;
-    let radial = length(vec2<f32>(p.x, p.z));
-    let shape = smoothstep(0.8, 0.2, radial) * smoothstep(0.0, 0.15, p.y) * smoothstep(1.0, 0.7, p.y);
-    return max(nn * shape - 0.1, 0.0) * 1.5;
+    return max(nn * shape - density_floor, 0.0) * 1.5;
 }
 
-fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_density_s  = max(mp(6u, 0u), 0.0);
@@ -973,23 +1054,11 @@ fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
 
     // Ray-sphere intersection in world space for volumetric march
     let view_dir = normalize(wp - ep);
-    let sphere_radius = 1.0;
 
-    // Ray from camera through this fragment, intersect bounding sphere
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - sphere_radius * sphere_radius;
-    let disc = b * b - c_val;
-
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.9; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let march_dist = t_far - t_near;
 
     let steps = 32;
@@ -1004,9 +1073,7 @@ fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
 
     for (var i = 0; i < 32; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let sample_world = ep + view_dir * ray_t;
-        // Convert to local space (centered, unit sphere)
-        let local_pos = sample_world - obj_center;
+        let local_pos = ep + view_dir * ray_t;
 
         let d = smoke_density(local_pos * p_detail, tt) * p_density_s;
         if d > 0.001 {
@@ -1033,6 +1100,7 @@ fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
     r.alpha = clamp(alpha, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -1481,7 +1549,7 @@ fn arc_brightness_3d(p: vec3<f32>, seed: f32, ts: f32, thick: f32, xc: f32, zc: 
     return (core + g) * end_fade;
 }
 
-fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
 
     // ── Tunable params (kind = 14) ──
@@ -1496,21 +1564,11 @@ fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
 
     let arc_n = i32(p_arc_count + 0.5);
 
-    // Ray-sphere intersection (radius = 1 in object space)
     let view_dir = normalize(wp - ep);
-    let sphere_radius = 1.0;
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - sphere_radius * sphere_radius;
-    let disc = b * b - c_val;
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.3; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far  = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let march_dist = t_far - t_near;
 
     let tt = t * p_speed;
@@ -1534,7 +1592,7 @@ fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
 
     for (var i = 0; i < 40; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t - obj_center;
+        let p = ep + view_dir * ray_t;
 
         var total = 0.0;
         for (var a = 0; a < 6; a++) {
@@ -1591,6 +1649,7 @@ fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
     r.alpha = clamp((1.0 - transmittance) * 1.5, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -1642,17 +1701,26 @@ fn rock_height_sample(n: vec3<f32>, scale: f32) -> f32 {
     return h1 * 0.35 + h2 * 0.25 + h3 * 0.2;
 }
 
-fn rock_height_gradient(n: vec3<f32>, scale: f32, eps: f32) -> vec3<f32> {
-    let hpx = rock_height_sample(n + vec3(eps, 0.0, 0.0), scale);
-    let hnx = rock_height_sample(n - vec3(eps, 0.0, 0.0), scale);
-    let hpy = rock_height_sample(n + vec3(0.0, eps, 0.0), scale);
-    let hny = rock_height_sample(n - vec3(0.0, eps, 0.0), scale);
-    let hpz = rock_height_sample(n + vec3(0.0, 0.0, eps), scale);
-    let hnz = rock_height_sample(n - vec3(0.0, 0.0, eps), scale);
-    return vec3<f32>(hpx - hnx, hpy - hny, hpz - hnz);
+/// Central-difference gradients: xyz of the height field, plus a finer bump.
+/// Keep this a loop. Written out as 12 separate calls it renders the same
+/// pixels but costs about 6x more GPU time (Apple M2 Max).
+fn rock_bump(n: vec3<f32>, scale: f32) -> vec3<f32> {
+    let eps = 0.01;
+    var grad = vec3<f32>(0.0);
+    var fine = vec3<f32>(0.0);
+    for (var i = 0; i < 6; i++) {
+        var dir = vec3<f32>(0.0);
+        dir[i / 2] = select(-1.0, 1.0, i % 2 == 0);
+        let q = n + dir * eps;
+        grad += dir * rock_height_sample(q, scale);
+        fine += dir * simplex3d(q * scale * 12.0);
+    }
+    return grad * 1.8 + fine * 0.25;
 }
 
-fn eval_rock(n: vec3<f32>, scale: f32) -> RockSurface {
+/// Colour + roughness only (`normal` is left as `n`). Enough for surfaces
+/// seen through something else, e.g. the bed under Water.
+fn eval_rock_unbumped(n: vec3<f32>, scale: f32) -> RockSurface {
     var rs: RockSurface;
     let p = n * scale;
 
@@ -1697,30 +1765,24 @@ fn eval_rock(n: vec3<f32>, scale: f32) -> RockSurface {
     // ── Roughness: mostly rough, polished only where worn ──
     rs.roughness = 0.8 + h4 * 0.15 - height * 0.1;
 
-    // ── Normal: gradient of the height field ──
-    let eps = 0.01;
-    // Compute gradient by sampling height at 6 offset positions
-    let grad = rock_height_gradient(n, scale, eps);
-
-    // Fine detail bump (separate, higher frequency)
-    let fg = vec3<f32>(
-        simplex3d((n + vec3(eps, 0.0, 0.0)) * scale * 12.0) - simplex3d((n - vec3(eps, 0.0, 0.0)) * scale * 12.0),
-        simplex3d((n + vec3(0.0, eps, 0.0)) * scale * 12.0) - simplex3d((n - vec3(0.0, eps, 0.0)) * scale * 12.0),
-        simplex3d((n + vec3(0.0, 0.0, eps)) * scale * 12.0) - simplex3d((n - vec3(0.0, 0.0, eps)) * scale * 12.0),
-    );
-
-    rs.normal = normalize(n + grad * 1.8 + fg * 0.25);
-
+    rs.normal = n;
     return rs;
 }
 
-fn mat_rock(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
+fn eval_rock(n: vec3<f32>, scale: f32) -> RockSurface {
+    var rs = eval_rock_unbumped(n, scale);
+    rs.normal = normalize(n + rock_bump(n, scale));
+    return rs;
+}
+
+/// Shared by Rock (21) and Field (22); `k` picks whose params to read.
+fn mat_rock(k: u32, wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
-    let p_bumps  = max(mp(21u, 0u), 0.0);
-    let p_hue    = clamp(mp(21u, 1u), 0.0, 1.0);
-    let p_sat    = max(mp(21u, 2u), 0.0);
-    let p_detail = max(mp(21u, 3u), 0.1);
+    let p_bumps  = max(mp(k, 0u), 0.0);
+    let p_hue    = clamp(mp(k, 1u), 0.0, 1.0);
+    let p_sat    = max(mp(k, 2u), 0.0);
+    let p_detail = max(mp(k, 3u), 0.1);
 
     let rock = eval_rock(n, 3.0 * p_detail);
     let tint = hue_color(p_hue);
@@ -1830,6 +1892,11 @@ fn mat_ice(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult
 // ── 17: Cloud (volumetric) ──
 
 fn cloud_density(p: vec3<f32>, t: f32) -> f32 {
+    // Shape first — see fire_density
+    let density_floor = 0.2;
+    let shape = smoothstep(1.0, 0.3, length(p));
+    if shape <= density_floor { return 0.0; }
+
     let wind = vec3<f32>(t * 0.1, 0.0, t * 0.05);
     let pp = p + wind;
     let n1 = simplex3d(pp * 1.5) * 0.5;
@@ -1837,12 +1904,10 @@ fn cloud_density(p: vec3<f32>, t: f32) -> f32 {
     let n3 = simplex3d(pp * 6.0 + vec3(1.7, 9.2, 4.1)) * 0.125;
     let noise = n1 + n2 + n3;
 
-    let radial = length(p);
-    let shape = smoothstep(1.0, 0.3, radial);
-    return max((noise * 0.5 + 0.5) * shape - 0.2, 0.0) * 2.0;
+    return max((noise * 0.5 + 0.5) * shape - density_floor, 0.0) * 2.0;
 }
 
-fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_density_s  = max(mp(17u, 0u), 0.0);
@@ -1852,20 +1917,10 @@ fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
     let ts = t * p_speed;
 
     let view_dir = normalize(wp - ep);
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - 1.0;
-    let disc = b * b - c_val;
-
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.9; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
 
     let steps = 32;
     let step_size = (t_far - t_near) / f32(steps);
@@ -1877,7 +1932,7 @@ fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
 
     for (var i = 0; i < 32; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let local = ep + view_dir * ray_t - obj_center;
+        let local = ep + view_dir * ray_t;
         let d = cloud_density(local * p_detail, ts) * p_density_s;
         if d > 0.001 {
             let ls = cloud_density((local + light_dir * 0.15) * p_detail, ts) * p_density_s;
@@ -1896,6 +1951,7 @@ fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
     r.alpha = clamp((1.0 - transmittance) * 1.1, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -1906,6 +1962,14 @@ fn explosion_density(p: vec3<f32>, t: f32) -> vec2<f32> {
     let phase = fract(t * 0.25);
     let expand = 0.15 + phase * 0.8;
     let fade = smoothstep(0.9, 1.0, phase);
+
+    // Shape first — see fire_density. `noise` below peaks at 0.93 + 0.5.
+    let density_floor = 0.08;
+    let noise_max = 1.43;
+    let radial = length(p);
+    let shell = smoothstep(expand + 0.15, expand * 0.3, radial)
+              * (1.0 - fade);
+    if shell * noise_max <= density_floor { return vec2(0.0); }
 
     // Scale position by expansion
     let pp = p / max(expand, 0.01);
@@ -1925,12 +1989,7 @@ fn explosion_density(p: vec3<f32>, t: f32) -> vec2<f32> {
     let n4 = simplex3d(warped * 12.0) * 0.06;
     let noise = n1 + n2 + n3 + n4 + 0.5;
 
-    let radial = length(p);
-    // Mushroom shape: rises upward
-    let rise = p.y * 0.3; // upper part is denser
-    let shell = smoothstep(expand + 0.15, expand * 0.3, radial)
-              * (1.0 - fade);
-    let density = max(noise * shell - 0.08, 0.0) * 3.0;
+    let density = max(noise * shell - density_floor, 0.0) * 3.0;
 
     // Temperature: hot core, cool edges, cools over time
     let core_heat = exp(-radial * radial / (expand * expand) * 2.0);
@@ -1939,7 +1998,7 @@ fn explosion_density(p: vec3<f32>, t: f32) -> vec2<f32> {
     return vec2(density, temp);
 }
 
-fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_force = max(mp(18u, 0u), 0.1);
@@ -1949,20 +2008,10 @@ fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
     let ts = t * p_speed;
 
     let view_dir = normalize(wp - ep);
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - 1.0;
-    let disc = b * b - c_val;
-
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.8; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let steps = 40;
     let step_size = (t_far - t_near) / f32(steps);
     var transmittance = 1.0;
@@ -1970,7 +2019,7 @@ fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
 
     for (var i = 0; i < 40; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let local = (ep + view_dir * ray_t - obj_center) / p_force;
+        let local = (ep + view_dir * ray_t) / p_force;
         let dt = explosion_density(local, ts);
         let d = dt.x;
         let temp = dt.y * p_heat;
@@ -2000,6 +2049,7 @@ fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center:
     r.alpha = clamp((1.0 - transmittance) * 1.1, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -2043,7 +2093,7 @@ fn tornado_density(p: vec3<f32>, t: f32) -> f32 {
     return max(density + edge_noise - 0.1, 0.0) * 2.0;
 }
 
-fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     // Tunable params
     let p_speed      = max(mp(19u, 0u), 0.0);
@@ -2053,20 +2103,10 @@ fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: v
     let ts = t * p_speed;
 
     let view_dir = normalize(wp - ep);
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - 1.0;
-    let disc = b * b - c_val;
-
-    if disc < 0.0 {
-        r.albedo = vec3(0.0); r.emission = vec3(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.7; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, 1.0);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let steps = 32;
     let step_size = (t_far - t_near) / f32(steps);
     var transmittance = 1.0;
@@ -2077,7 +2117,7 @@ fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: v
 
     for (var i = 0; i < 32; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        var local = ep + view_dir * ray_t - obj_center;
+        var local = ep + view_dir * ray_t;
         // Twist horizontally to vary spiral tightness
         let twist_a = local.y * p_twist * 1.5;
         let cs = cos(twist_a); let sn = sin(twist_a);
@@ -2101,6 +2141,7 @@ fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: v
     r.alpha = clamp((1.0 - transmittance) * 1.0, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -2252,7 +2293,7 @@ fn mat_slash(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) 
 // small drop with a thin trail along its velocity direction. The bounding
 // sphere is a fixed radius; particles fade out beyond it or when they age.
 
-fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     let p_hue        = clamp(mp(24u, 0u), 0.85, 1.15);
     let p_density    = max(mp(24u, 1u), 0.0);
@@ -2263,21 +2304,11 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
     let p_trail      = clamp(mp(24u, 6u), 0.0, 1.0);
     let p_brightness = max(mp(24u, 7u), 0.0);
 
-    // Ray-sphere bounds (object-local sphere of radius 1.4 — particles can fly out beyond original mesh)
     let view_dir = normalize(wp - ep);
-    let bounds_r: f32 = 1.4;
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - bounds_r * bounds_r;
-    let disc = b * b - c_val;
-    if disc < 0.0 {
-        r.albedo = vec3<f32>(0.0); r.emission = vec3<f32>(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.3; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far  = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, volume_reach);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let march_dist = t_far - t_near;
 
     let steps = 28;
@@ -2302,7 +2333,7 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
 
     for (var i = 0; i < 28; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t - obj_center;
+        let p = ep + view_dir * ray_t;
 
         var density = 0.0;
         for (var j = 0; j < 6; j++) {
@@ -2363,6 +2394,7 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec
     r.alpha = clamp((1.0 - transmittance) * 1.4, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -2447,6 +2479,11 @@ fn aura_density(p: vec3<f32>, t: f32, p_density: f32, p_wave: f32) -> f32 {
     let streak = sin(phi * 6.0 + t * 3.0 + height * 8.0) * 0.5 + 0.5;
     let stream_mask = mix(1.0, streak, clamp(p_wave * 0.3, 0.0, 1.0));
 
+    // Shape first — see fire_density
+    let density_floor = 0.05;
+    let shape = shell * stream_mask * p_density;
+    if shape <= density_floor { return 0.0; }
+
     let warp = vec3<f32>(
         simplex3d(p * 1.5 + vec3<f32>(t * 0.3, 0.0, 1.7)),
         simplex3d(p * 1.5 + vec3<f32>(0.0, t * 0.4, 4.7)),
@@ -2454,10 +2491,10 @@ fn aura_density(p: vec3<f32>, t: f32, p_density: f32, p_wave: f32) -> f32 {
     );
     let nn = simplex3d(p * 3.0 + warp * 0.5 + vec3<f32>(0.0, -t * 1.2, 0.0)) * 0.5 + 0.5;
 
-    return max(nn * shell * stream_mask * p_density - 0.05, 0.0) * 2.0;
+    return max(nn * shape - density_floor, 0.0) * 2.0;
 }
 
-fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3<f32>) -> MaterialResult {
+fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
     var r: MaterialResult;
     let p_hue        = clamp(mp(26u, 0u), 0.0, 1.0);
     let p_intensity  = max(mp(26u, 1u), 0.0);
@@ -2470,18 +2507,10 @@ fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
     let ts = t * p_speed;
 
     let view_dir = normalize(wp - ep);
-    let oc = ep - obj_center;
-    let b = dot(oc, view_dir);
-    let c_val = dot(oc, oc) - p_radius * p_radius;
-    let disc = b * b - c_val;
-    if disc < 0.0 {
-        r.albedo = vec3<f32>(0.0); r.emission = vec3<f32>(0.0); r.alpha = 0.0;
-        r.metallic = 0.0; r.roughness = 0.5; r.normal = n; r.is_emissive_only = true;
-        return r;
-    }
-    let sqrt_disc = sqrt(disc);
-    let t_near = max(-b - sqrt_disc, 0.0);
-    let t_far  = -b + sqrt_disc;
+    let span = march_span(ep, view_dir, p_radius);
+    if span.y <= span.x { return empty_volume(n); }
+    let t_near = span.x;
+    let t_far = span.y;
     let march_dist = t_far - t_near;
 
     let steps = 28;
@@ -2496,7 +2525,7 @@ fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
 
     for (var i = 0; i < 28; i++) {
         let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t - obj_center;
+        let p = ep + view_dir * ray_t;
         let d = aura_density(p, ts, p_density, p_wave);
         if d > 0.001 {
             let r_local = length(p);
@@ -2517,6 +2546,7 @@ fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, obj_center: vec3
     r.alpha = clamp((1.0 - transmittance) * 1.3, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -2534,7 +2564,14 @@ fn dispatch_material(
     t: f32,
     uv: vec2<f32>,
     obj_center: vec3<f32>,
+    obj_radii: vec3<f32>,
 ) -> MaterialResult {
+    // Volumes march a unit sphere at the origin, so give them the view ray in
+    // the object's own units. The object's rotation is ignored: fire rises
+    // whichever way its mesh is turned.
+    let vol_wp = (wp - obj_center) / obj_radii;
+    let vol_ep = (ep - obj_center) / obj_radii;
+
     var mat: MaterialResult;
     switch k {
         case 0u:  { mat = mat_bubble(wp, wn, ep, t); }
@@ -2542,8 +2579,8 @@ fn dispatch_material(
         case 2u:  { mat = mat_portal(wp, wn, ep, t, uv); }
         case 3u:  { mat = mat_grid(wp, wn, ep, t, uv); }
         case 4u:  { mat = mat_water(wp, wn, ep, t); }
-        case 5u:  { mat = mat_fire(wp, wn, ep, t, obj_center); }
-        case 6u:  { mat = mat_smoke(wp, wn, ep, t, obj_center); }
+        case 5u:  { mat = mat_fire(vol_wp, wn, vol_ep, t); }
+        case 6u:  { mat = mat_smoke(vol_wp, wn, vol_ep, t); }
         case 7u:  { mat = mat_aurora(wp, wn, ep, t, uv); }
         case 8u:  { mat = mat_hologram(wp, wn, ep, t, uv); }
         case 9u:  { mat = mat_crystal(wp, wn, ep, t); }
@@ -2551,18 +2588,18 @@ fn dispatch_material(
         case 11u: { mat = mat_neon(wp, wn, ep, t, uv); }
         case 12u: { mat = mat_shield(wp, wn, ep, t); }
         case 13u: { mat = mat_dissolve(wp, wn, ep, t, uv); }
-        case 14u: { mat = mat_lightning(wp, wn, ep, t, obj_center); }
+        case 14u: { mat = mat_lightning(vol_wp, wn, vol_ep, t); }
         case 15u: { mat = mat_lava(wp, wn, ep, t); }
         case 16u: { mat = mat_ice(wp, wn, ep, t); }
-        case 17u: { mat = mat_cloud(wp, wn, ep, t, obj_center); }
-        case 18u: { mat = mat_explosion(wp, wn, ep, t, obj_center); }
-        case 19u: { mat = mat_tornado(wp, wn, ep, t, obj_center); }
+        case 17u: { mat = mat_cloud(vol_wp, wn, vol_ep, t); }
+        case 18u: { mat = mat_explosion(vol_wp, wn, vol_ep, t); }
+        case 19u: { mat = mat_tornado(vol_wp, wn, vol_ep, t); }
         case 20u: { mat = mat_skin(wp, wn, ep, t); }
-        case 21u: { mat = mat_rock(wp, wn, ep, t); }
+        case 21u, 22u: { mat = mat_rock(k, wp, wn, ep, t); }
         case 23u: { mat = mat_slash(wp, wn, ep, t, uv); }
-        case 24u: { mat = mat_blood(wp, wn, ep, t, obj_center); }
+        case 24u: { mat = mat_blood(vol_wp, wn, vol_ep, t); }
         case 25u: { mat = mat_summon(wp, wn, ep, t, uv); }
-        case 26u: { mat = mat_aura(wp, wn, ep, t, obj_center); }
+        case 26u: { mat = mat_aura(vol_wp, wn, vol_ep, t); }
         default:  { mat = mat_metal(wp, wn, ep, t); }
     }
     return mat;
@@ -2575,7 +2612,14 @@ fn dispatch_material(
 /// - alpha:    1 - (1-a)(1-b·b_mix)
 /// - metallic/roughness: weighted toward primary
 /// - normal: keep primary (lighting stays consistent)
-fn composite_layers(a: MaterialResult, b: MaterialResult, b_mix: f32) -> MaterialResult {
+fn composite_layers(a_in: MaterialResult, b_in: MaterialResult, b_mix: f32) -> MaterialResult {
+    var a = a_in;
+    var b = b_in;
+    // A volume over a flat glow (or the reverse): bring both to the same form.
+    if a.is_emissive_only && b.is_emissive_only && a.is_premultiplied != b.is_premultiplied {
+        if !a.is_premultiplied { a.emission *= a.alpha; a.is_premultiplied = true; }
+        if !b.is_premultiplied { b.emission *= b.alpha; b.is_premultiplied = true; }
+    }
     let bm = clamp(b_mix, 0.0, 1.0);
     let bb_a = b.alpha * bm;
     var r: MaterialResult;
@@ -2586,6 +2630,7 @@ fn composite_layers(a: MaterialResult, b: MaterialResult, b_mix: f32) -> Materia
     r.roughness= mix(a.roughness, b.roughness, bb_a * 0.5);
     r.normal   = a.normal;
     r.is_emissive_only = a.is_emissive_only && b.is_emissive_only;
+    r.is_premultiplied = a.is_premultiplied && b.is_premultiplied;
     return r;
 }
 
@@ -2620,12 +2665,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Primary material
     let k = u32(in.material.z + 0.5);
-    var mat = dispatch_material(k, wp, wn, ep, t, uv, in.object_center);
+    if in.layer2.z > 0.5 {
+        own_kind = i32(k);
+        own_params = array<vec4<f32>, 2>(in.params_lo, in.params_hi);
+    }
+    volume_reach = in.layer2.w;
+    var mat = dispatch_material(k, wp, wn, ep, t, uv, in.object_center, in.object_radii);
 
     // Optional secondary layer (layer2.x = kind, -1 = none; layer2.y = alpha mix)
     let k2 = in.layer2.x;
     if k2 >= 0.0 {
-        let mat2 = dispatch_material(u32(k2 + 0.5), wp, wn, ep, t, uv, in.object_center);
+        let mat2 = dispatch_material(u32(k2 + 0.5), wp, wn, ep, t, uv, in.object_center, in.object_radii);
         mat = composite_layers(mat, mat2, in.layer2.y);
     }
 
@@ -2658,8 +2708,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Per-instance colour tint. Plain multiplicative tint is identity
     // for white (gallery default) so this affects only callers that
     // pass a non-white `instance.color` — keeping every other consumer
-    // of MaterialPass visually unchanged.
-    result = vec4<f32>(result.rgb * in.color.rgb, result.a * in.color.a);
+    // of MaterialPass visually unchanged. `color.a` fades light and
+    // coverage together (the output is premultiplied).
+    result = vec4<f32>(result.rgb * in.color.rgb, result.a) * in.color.a;
 
     // Atmospheric fog — skip when `material.w < -0.5`. Hosts that
     // place the camera far from the scene (matcha-fx puts it ~30
@@ -2669,9 +2720,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // pixel becomes fog). The gallery always passes ≥ 0 here, so
     // this branch is invisible to it.
     let skip_fog = in.material.w < -0.5;
-    if (skip_fog) {
-        return result;
+    if !skip_fog {
+        result = vec4<f32>(apply_fog(result.rgb, result.a, wp, ep), result.a);
     }
-    let fogged = apply_fog(result.rgb, wp, ep);
-    return vec4<f32>(fogged, result.a);
+    return cover_backdrop(result, camera.screen.x);
 }
