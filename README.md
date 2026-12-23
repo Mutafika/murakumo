@@ -37,6 +37,8 @@ murakumo = { git = "https://github.com/Mutafika/murakumo", rev = "<commit-hash>"
   求めるので 10 万粒を超えても状態を持たない。 光を 16bit 浮動小数の面に上限なしで足し込み、
   にじませてから画面の明るさへ現像するので、 重なった光が写真のように白く飛ぶ
   (`set_bloom` でにじみ、 `set_whiten` で白く飛ぶ度合いを変えられる)。
+  粒は `core` でまぶしい芯と色の濃い縁に、 `streak_s` で自分の色の光の筋を引くようになる。
+  火の粉は `hold` が 0 なら炭のように赤く沈み、 1 なら色を保って薄れる。
   花火や溶接のような「光っている物」はこちら。
 
 ## Local Development

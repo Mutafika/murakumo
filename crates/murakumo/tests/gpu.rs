@@ -666,3 +666,54 @@ fn 火の粉は通った道に残り_時間が経つと消える() {
     assert_eq!(gone, 0);
     assert_eq!(fireworks(&gpu, COLOR, 0.0, &[flying(0.9)]), fireworks(&gpu, COLOR, 0.0, &[flying(0.9)]), "同じ時刻なら同じ絵");
 }
+
+#[test]
+fn 芯のある頭は_真ん中だけまぶしく縁に色が残る() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |core| {
+        let e = Emitter { core, head_width: 0.4, ..still([9.0, 0.4, 0.3]) };
+        fireworks(&gpu, COLOR, 0.0, &[e])
+    };
+    let (flat, cored) = (shot(0.0), shot(1.0));
+    let dazzling = |img: &[[u8; 4]]| img.iter().filter(|p| p[0] > 250).count();
+    assert!(dazzling(&cored) > 0 && dazzling(&cored) * 3 < dazzling(&flat), "{} / {}", dazzling(&cored), dazzling(&flat));
+    assert!(at(&cored, 0.0, 0.0)[1] > at(&flat, 0.0, 0.0)[1], "芯は白に近い");
+    let rim = at(&cored, 0.2, 0.0);
+    assert!(rim[0] > 60 && rim[1] < rim[0] / 2, "縁は赤い {rim:?}");
+}
+
+#[test]
+fn 頭は自分の色の筋を_後ろへ先細りに引く() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |streak_s| {
+        let e = Emitter {
+            origin: [-1.5, 0.0, 0.0], velocity: [3.0, 0.0, 0.0], age: 0.8, streak_s, core: 1.0,
+            ..still([0.3, 9.0, 0.3])
+        };
+        fireworks(&gpu, COLOR, 0.0, &[e])
+    };
+    let (plain, streaked) = (shot(0.0), shot(0.5));
+    // 頭は x = 0.9。 筋は 1.5 手前まで伸びる。
+    let green = |img: &[[u8; 4]], x| at(img, x, 0.0)[1];
+    assert_eq!(green(&plain, 0.3), 0, "引かなければ後ろは暗い");
+    let (near, far) = (green(&streaked, 0.5), green(&streaked, -0.1));
+    assert!(near > far && far > 10, "頭から離れるほど暗い {near} / {far}");
+    assert!(at(&streaked, 0.5, 0.0)[0] < near / 2, "筋は頭の色");
+    assert_eq!(green(&streaked, -0.8), 0, "長さより後ろには無い");
+}
+
+#[test]
+fn 色を保つ火の粉は赤く沈まない() {
+    let Some(gpu) = gpu() else { return };
+    let sum = |hold| {
+        let e = Emitter {
+            origin: [-1.5, 0.0, 0.0], velocity: [3.0, 0.0, 0.0], age: 0.9, burn_s: 0.1, shed_s: 0.9,
+            ember_color: [2.0, 2.0, 2.0], ember_width: 0.05, rate: 400.0, life: 0.8, hold, ..Default::default()
+        };
+        let img = fireworks(&gpu, COLOR, 0.0, &[e]);
+        img.iter().fold([0u32; 3], |s, p| [s[0] + p[0] as u32, s[1] + p[1] as u32, s[2] + p[2] as u32])
+    };
+    let (coal, flame) = (sum(0.0), sum(1.0));
+    assert!(coal[0] * 4 > coal[2] * 5, "冷めると赤い {coal:?}");
+    assert!(flame[0].abs_diff(flame[2]) * 50 < flame[0], "色が変わらない {flame:?}");
+}

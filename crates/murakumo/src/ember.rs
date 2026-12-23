@@ -64,7 +64,14 @@ pub struct Emitter {
     pub shed_s: f32,
     /// 火の粉の乱数の種。
     pub seed: u32,
-    pub _pad: [u32; 2],
+    /// 頭の光り方 (0..1)。 0 は一様に光る玉、 1 は小さくまぶしい芯と色の濃い縁。
+    pub core: f32,
+    /// 頭が自分の色で引く、 先細りの光の筋の長さ (秒)。 0 なら引かない。
+    pub streak_s: f32,
+    /// 火の粉が元の色を保つ割合 (0..1)。 0 は冷めるにつれて赤く沈む (炭や鉄の火の粉)、
+    /// 1 は色を変えずに薄れる (色の付いた炎)。
+    pub hold: f32,
+    pub _pad: [f32; 3],
 }
 
 impl Emitter {
@@ -283,7 +290,7 @@ mod tests {
     #[test]
     fn shader_の並びと大きさが揃う() {
         // vec4 が 8 つ。 storage buffer の配列は 16 バイト境界で並ぶ。
-        assert_eq!(std::mem::size_of::<Emitter>(), 8 * 16);
+        assert_eq!(std::mem::size_of::<Emitter>(), 9 * 16);
     }
 
     #[test]

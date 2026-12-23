@@ -16,7 +16,8 @@ struct Emitter {
     ember_color: vec3<f32>, ember_width: f32,
     rate: f32, life: f32, inherit: f32, fall: f32,
     scatter: f32, turbulence: f32, glitter: f32, blur_s: f32,
-    shed_s: f32, seed: u32, _pad0: u32, _pad1: u32,
+    shed_s: f32, seed: u32, core: f32, streak_s: f32,
+    hold: f32, _pad0: f32, _pad1: f32, _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera;
@@ -33,12 +34,20 @@ const MIN_RADIUS_PX: f32 = 0.8;
 const LAST_LIGHT: f32 = 0.22;
 /// 縁での落ち方。 exp(-GAUSS) まで薄れた所で切る。
 const GAUSS: f32 = 4.5;
+/// 芯のある頭: 縁の明るさ (芯を 1 として)、 芯の細さ、 芯が白へ寄る度合い。
+const RIM_LIGHT: f32 = 0.17;
+const CORE_TIGHT: f32 = 26.0;
+const CORE_WHITE: f32 = 0.28;
+/// 頭が引く光の筋の、 根元の明るさ (頭を 1 として)。
+const STREAK_LIGHT: f32 = 0.13;
 
 struct Varying {
     @builtin(position) clip: vec4<f32>,
     // x = 進む向き, y = 横 (太さを 1 とした長さ), z = 帯の長さ
     @location(0) local: vec3<f32>,
     @location(1) @interpolate(flat) color: vec3<f32>,
+    // x = 芯の強さ, y = 動きのぶれの長さ (太さを 1 として), z = 光の筋を引くなら 1
+    @location(2) @interpolate(flat) shape: vec3<f32>,
 };
 
 fn hash(a: u32, b: u32) -> f32 {
@@ -46,6 +55,10 @@ fn hash(a: u32, b: u32) -> f32 {
     h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
     h = (h ^ (h >> 12u)) * 0x297A2D39u;
     return f32((h ^ (h >> 15u)) >> 8u) / 16777216.0;
+}
+
+fn max3(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
 }
 
 /// 抵抗 k の下で t 秒進む量。 x = 初速に掛ける時間, y = 加速度に掛ける時間^2。
@@ -85,9 +98,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, @location(0) id: vec2<u32>) -> Varyin
     var front: vec3<f32>;
     var back: vec3<f32>;
     var width: f32;
+    // 帯のうち、 動きのぶれが占める割合。 残りは光の筋。
+    var smear = 1.0;
+    out.shape = vec3<f32>(0.0);
     if id.y == 0u {
+        let reach = max(e.blur_s, e.streak_s);
         front = path(e, e.age);
-        back = path(e, e.age - e.blur_s);
+        back = path(e, e.age - reach);
+        smear = e.blur_s / max(reach, 1e-6);
+        out.shape = vec3<f32>(e.core, 0.0, step(1e-6, e.streak_s));
         width = e.head_width;
         out.color = e.head_color;
     } else {
@@ -109,14 +128,15 @@ fn vs_main(@builtin(vertex_index) vi: u32, @location(0) id: vec2<u32>) -> Varyin
         width = e.ember_width * mix(0.8, 1.7, big);
         // 冷めるほど青、 緑の順に抜けて赤く沈む。
         let heat = 1.0 - a / life;
-        let cooled = e.ember_color * vec3<f32>(1.0, pow(heat, 0.55), pow(heat, 1.6)) * pow(heat, 1.4);
+        let redden = mix(vec3<f32>(1.0, pow(heat, 0.55), pow(heat, 1.6)), vec3<f32>(1.0), e.hold);
+        let cooled = e.ember_color * redden * pow(heat, 1.4);
         // またたき。 消える間際に一瞬だけ白く弾ける。
         let blink = hash(key, 16u + u32(e.age * 26.0 + hash(key, 7u)));
         let steady = mix(1.0, 3.0 * blink * blink, e.glitter);
         let snap = (heat - mix(0.08, 0.35, hash(key, 8u))) * life / 0.014;
         let pop = e.glitter * 5.0 * exp(-snap * snap) * step(0.6, hash(key, 9u));
         out.color = cooled * mix(0.35, 4.0, big) * steady * mix(1.0, LAST_LIGHT, born / e.shed_s)
-            + max(e.ember_color.r, max(e.ember_color.g, e.ember_color.b)) * pop * vec3<f32>(1.0, 0.78, 0.48);
+            + pop * mix(max3(e.ember_color) * vec3<f32>(1.0, 0.78, 0.48), e.ember_color, e.hold);
     }
 
     let cf = cam.view_proj * vec4<f32>(front, 1.0);
@@ -138,16 +158,33 @@ fn vs_main(@builtin(vertex_index) vi: u32, @location(0) id: vec2<u32>) -> Varyin
     let p = mix(pb - axis * r, pf + axis * r, along01) + across * side * r;
     out.clip = vec4<f32>(p / half_size * cf.w, 0.5 * cf.w, cf.w);
     out.local = vec3<f32>(mix(-1.0, len / r + 1.0, along01), side, len / r);
+    out.shape.y = smear * len / r;
     // 細すぎる分と、 動いて引き伸ばされた分だけ薄める。
     let shrink = min(real / r, 1.0);
-    out.color *= shrink * shrink * inverseSqrt(1.0 + 0.5 * len / r);
+    out.color *= shrink * shrink * inverseSqrt(1.0 + 0.5 * out.shape.y);
     return out;
 }
 
 @fragment
 fn fs_main(in: Varying) -> @location(0) vec4<f32> {
-    let along = in.local.x - clamp(in.local.x, 0.0, in.local.z);
-    let d2 = along * along + in.local.y * in.local.y;
-    if d2 >= 1.0 { discard; }
-    return vec4<f32>(in.color * exp(-GAUSS * d2), 0.0);
+    let core = in.shape.x;
+    let len = in.local.z;
+    let y2 = in.local.y * in.local.y;
+    let along = in.local.x - clamp(in.local.x, len - in.shape.y, len);
+    let d2 = along * along + y2;
+
+    var light = vec3<f32>(0.0);
+    if d2 < 1.0 {
+        light = in.color * mix(1.0, RIM_LIGHT, core) * exp(-GAUSS * d2);
+        let hot = mix(in.color, vec3<f32>(max3(in.color)), CORE_WHITE);
+        light += hot * core * exp(-CORE_TIGHT * d2);
+    }
+    if in.shape.z > 0.0 && in.local.x < len {
+        // 後ろへ行くほど細く、 暗く。
+        let s = clamp(in.local.x / max(len, 1e-3), 0.0, 1.0);
+        let thin = mix(0.18, 0.62, s);
+        light += in.color * STREAK_LIGHT * s * s * exp(-GAUSS * y2 / (thin * thin));
+    }
+    if max3(light) <= 0.0 { discard; }
+    return vec4<f32>(light, 0.0);
 }
