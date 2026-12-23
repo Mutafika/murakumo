@@ -87,6 +87,8 @@ struct DrawExtras {
     /// `layer2.z` = 1 なら `params` を使う。 `layer2.w` = 体積が広がる半径。
     layer: LayerInstance,
     params: [f32; PARAMS_PER_MATERIAL],
+    /// 0..1。
+    seed: f32,
 }
 
 impl DrawExtras {
@@ -94,7 +96,7 @@ impl DrawExtras {
         let mut layer = draw.layer;
         layer.layer2[2] = if draw.params.is_some() { 1.0 } else { 0.0 };
         layer.layer2[3] = volume_reach(draw.material_index).unwrap_or(1.0);
-        Self { layer, params: draw.params.unwrap_or_default() }
+        Self { layer, params: draw.params.unwrap_or_default(), seed: spread_seed(draw.seed) }
     }
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -102,14 +104,20 @@ impl DrawExtras {
         // layouts feed the same pipeline — sharing a location is a
         // create_render_pipeline validation error. seimei occupies 0..=11, so
         // 12 is the first free slot.
-        const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-            wgpu::vertex_attr_array![12 => Float32x4, 13 => Float32x4, 14 => Float32x4];
+        const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+            wgpu::vertex_attr_array![12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &ATTRIBUTES,
         }
     }
+}
+
+/// 渡された種を 0..1 に散らす。 1 違いの番号でも離れた値になり、 0 は 0 のまま。
+fn spread_seed(seed: f32) -> f32 {
+    const GOLDEN_RATIO: f64 = 0.618_033_988_749_895;
+    (f64::from(seed) * GOLDEN_RATIO).rem_euclid(1.0) as f32
 }
 
 // ── Material params uniform ──
@@ -149,6 +157,11 @@ pub struct MaterialDraw<'a> {
     /// [`default_values`](crate::default_values) を元に変えたい所だけ書き換えて渡す。
     /// セカンダリレイヤーには効かない。
     pub params: Option<[f32; PARAMS_PER_MATERIAL]>,
+    /// 体積 (炎・煙・爆発など) の模様を変える種。 番号でも乱数でもよい。
+    ///
+    /// 模様は経過時間だけで決まるので、 同時に出した物は同じ種だと揃って動く。
+    /// 描いている間は同じ値を渡し続けること (変えると模様が飛ぶ)。
+    pub seed: f32,
 }
 
 // ── MaterialPass ──
@@ -178,6 +191,8 @@ pub struct MaterialPass {
     // State
     eye: Vec3,
     coverage: f32,
+    /// 描画先が sRGB 形式 (書き込む時に自分で変換する) か。 シェーダ側で二重に変換しないために要る。
+    target_encodes: bool,
     material_params: [[f32; PARAMS_PER_MATERIAL]; MATERIAL_COUNT],
 }
 
@@ -505,6 +520,7 @@ impl MaterialPass {
             extras_buffer,
             eye: Vec3::ZERO,
             coverage: 0.0,
+            target_encodes: surface_format.is_srgb(),
             material_params,
         }
     }
@@ -525,7 +541,9 @@ impl MaterialPass {
         let mut u = *camera_uniform;
         self.eye = Vec4::from(u.position).truncate();
         u.position[3] = time;
-        u.clip_min[0] = self.coverage; // シェーダは clip を読まない
+        // シェーダは clip を読まないので、 空いている欄で渡す。
+        u.clip_min[0] = self.coverage;
+        u.clip_min[1] = if self.target_encodes { 1.0 } else { 0.0 };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&u));
     }
 

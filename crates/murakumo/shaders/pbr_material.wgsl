@@ -11,7 +11,9 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     position: vec4<f32>,   // xyz = eye position, w = time
-    screen: vec4<f32>,     // x = coverage (sits in seimei's clip_min, unused here)
+    // Sits in seimei's clip_min, unused here. x = coverage, y = 1 when the
+    // target encodes to sRGB by itself (the `...Srgb` formats).
+    screen: vec4<f32>,
     clip_max: vec4<f32>,
 };
 
@@ -52,6 +54,22 @@ var<private> own_params: array<vec4<f32>, 2>;
 
 // Radius of the volume being marched, with the mesh's own radius = 1.
 var<private> volume_reach: f32 = 1.0;
+
+// How far this instance looks up its noise from the others. Volumes add it to
+// their noise, so that two of a kind drawn at the same age don't move in lockstep.
+var<private> seed: f32 = 0.0;
+const SEED_SPREAD: f32 = 97.0;
+
+// Screen position of the pixel being shaded.
+var<private> pixel: vec2<f32>;
+
+// Angle one pixel covers. Times the distance = a pixel's size out there.
+var<private> pixel_angle: f32;
+
+/// 0..1, spread evenly over neighbouring pixels (interleaved gradient noise).
+fn pixel_dither() -> f32 {
+    return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+}
 
 /// Read the i-th parameter (0..8) for material kind k.
 fn mp(k: u32, i: u32) -> f32 {
@@ -179,6 +197,7 @@ struct InstanceInput {
     @location(12) layer2: vec4<f32>,
     @location(13) params_lo: vec4<f32>,
     @location(14) params_hi: vec4<f32>,
+    @location(15) seed: f32,
 };
 
 struct VertexOutput {
@@ -193,6 +212,7 @@ struct VertexOutput {
     @location(7) object_radii: vec3<f32>,
     @location(8) @interpolate(flat) params_lo: vec4<f32>,
     @location(9) @interpolate(flat) params_hi: vec4<f32>,
+    @location(10) @interpolate(flat) seed: f32,
 };
 
 // ════════════════════════════════════════════════════
@@ -227,6 +247,7 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     out.layer2 = instance.layer2;
     out.params_lo = instance.params_lo;
     out.params_hi = instance.params_hi;
+    out.seed = instance.seed;
     // Extract object center from model matrix (translation column)
     out.object_center = vec3<f32>(
         model_matrix[3].x,
@@ -392,25 +413,33 @@ struct MaterialResult {
     is_premultiplied: bool,
 };
 
-/// Linear light → what the screen shows (tonemap + gamma).
-fn to_display(color: vec3<f32>) -> vec3<f32> {
-    return pow(aces_tonemap(color), vec3(1.0 / 2.2));
+fn target_encodes() -> bool { return camera.screen.y > 0.5; }
+
+/// Linear light → the value to write to the target. Encoding for a target that
+/// does it again would wash every colour out.
+fn to_target(light: vec3<f32>) -> vec3<f32> {
+    let shown = aces_tonemap(light);
+    if target_encodes() { return shown; }
+    return pow(shown, vec3(1.0 / 2.2));
 }
 
-// A mid-grey backdrop, as shown on screen and as the linear light
-// `to_display` maps to it.
-const BACKDROP_DISPLAY: f32 = 0.5;
-const BACKDROP_LINEAR: f32 = 0.1513;
+// Light that tonemaps to mid-grey: 0.5 on screen.
+const GREY_BACKDROP: f32 = 0.1513;
 
-/// Premultiplied output for a volume. Blending happens on display values, not
-/// on light, so no (rgb, alpha) is right over every backdrop. This pair matches
-/// `to_display(light + backdrop * (1 - alpha))` over black and over mid-grey.
+/// Premultiplied output for a volume. Blending happens on tonemapped values,
+/// not on light, so no (rgb, alpha) is right over every backdrop. This pair
+/// matches `to_target(light + backdrop * (1 - alpha))` over black and mid-grey.
 fn resolve_volume(light: vec3<f32>, alpha: f32) -> vec4<f32> {
-    let over_black = to_display(light);
-    let over_grey = to_display(light + BACKDROP_LINEAR * (1.0 - alpha));
-    let through = dot(over_grey - over_black, vec3(1.0 / 3.0)) / BACKDROP_DISPLAY;
+    let grey = vec3<f32>(GREY_BACKDROP);
+    let over_black = to_target(light);
+    let over_grey = to_target(light + grey * (1.0 - alpha));
+    let through = dot(over_grey - over_black, vec3(1.0 / 3.0)) / to_target(grey).x;
     return vec4<f32>(over_black, clamp(1.0 - through, 0.0, 1.0));
 }
+
+// Where the light on smoke and blood comes from (they don't use the scene's
+// lights): behind the viewer's right shoulder, high up.
+const SUN_DIR: vec3<f32> = vec3<f32>(0.4494, 0.7990, 0.3995);
 
 /// Where a ray enters (x) and leaves (y) a sphere of radius `r` at the origin.
 /// x is 0 when the eye is inside; y <= x on a miss.
@@ -423,6 +452,26 @@ fn march_span(eye: vec3<f32>, dir: vec3<f32>, r: f32) -> vec2<f32> {
     return vec2<f32>(max(-b - half_len, 0.0), -b + half_len);
 }
 
+struct Approach {
+    dist: f32,      // gap between the ray and the segment
+    depth: f32,     // where on the ray
+    along: f32,     // where on the segment, 0..1
+};
+
+/// Where a ray passes closest to the segment a-b. Thin things (bolts, jets) are
+/// drawn from this: marching would step right over them.
+fn ray_to_segment(eye: vec3<f32>, dir: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> Approach {
+    let ab = b - a;
+    let ao = eye - a;
+    let slant = dot(dir, ab);
+    let toward = dot(dir, ao);
+    var r: Approach;
+    r.along = clamp((dot(ab, ao) - slant * toward) / max(dot(ab, ab) - slant * slant, 1e-7), 0.0, 1.0);
+    r.depth = max(r.along * slant - toward, 0.0);
+    r.dist = length(ao + dir * r.depth - ab * r.along);
+    return r;
+}
+
 /// What a volume returns for a ray that misses it.
 fn empty_volume(n: vec3<f32>) -> MaterialResult {
     var r: MaterialResult;
@@ -433,12 +482,13 @@ fn empty_volume(n: vec3<f32>) -> MaterialResult {
 }
 
 /// Hide the backdrop at least in step with how bright the light looks. A
-/// transparent window is composited on sRGB-encoded values: rgb gets encoded and
-/// alpha doesn't, so without this, thin light adds up to white over a bright
+/// transparent window is composited on sRGB-encoded values: rgb ends up encoded
+/// and alpha doesn't, so without this, thin light adds up to white over a bright
 /// desktop. rgb is untouched, so nothing changes over black.
 fn cover_backdrop(color: vec4<f32>, coverage: f32) -> vec4<f32> {
-    let brightest = clamp(max(color.r, max(color.g, color.b)), 0.0, 1.0);
-    return vec4<f32>(color.rgb, max(color.a, pow(brightest, 1.0 / 2.2) * coverage));
+    var brightest = clamp(max(color.r, max(color.g, color.b)), 0.0, 1.0);
+    if target_encodes() { brightest = pow(brightest, 1.0 / 2.2); }
+    return vec4<f32>(color.rgb, max(color.a, brightest * coverage));
 }
 
 /// Light the material and return a **premultiplied** display colour.
@@ -449,7 +499,7 @@ fn apply_pbr_lighting(
 ) -> vec4<f32> {
     if mat.is_emissive_only {
         if mat.is_premultiplied { return resolve_volume(mat.emission, mat.alpha); }
-        return vec4<f32>(to_display(mat.emission) * mat.alpha, mat.alpha);
+        return vec4<f32>(to_target(mat.emission) * mat.alpha, mat.alpha);
     }
 
     let n = mat.normal;
@@ -515,7 +565,7 @@ fn apply_pbr_lighting(
     }
 
     let color = ambient + lo + mat.emission;
-    return vec4<f32>(to_display(color) * mat.alpha, mat.alpha);
+    return vec4<f32>(to_target(color) * mat.alpha, mat.alpha);
 }
 
 // ════════════════════════════════════════════════════
@@ -537,10 +587,10 @@ fn apply_fog(color: vec3<f32>, alpha: f32, world_pos: vec3<f32>, eye_pos: vec3<f
 //  For flat/cube materials: use world_pos for procedural coordinates
 // ════════════════════════════════════════════════════════════════════════
 
-/// Smooth hue-cycle color (h ∈ 0..1). Pastel: cosine-based, S≈0.5.
+/// Smooth hue-cycle color (h ∈ 0..1), softer than `hue_sat` and in the same
+/// order: h=0 red, 0.33 green, 0.66 blue.
 fn hue_color(h: f32) -> vec3<f32> {
-    let phase = h * TAU;
-    return 0.5 + 0.5 * vec3<f32>(cos(phase), cos(phase + 2.094), cos(phase + 4.189));
+    return 0.5 + 0.5 * cos(TAU * (h - vec3<f32>(0.0, 1.0, 2.0) / 3.0));
 }
 
 /// Fully-saturated hue (HSV with S=V=1). h=0 red, 0.083 orange, 0.16 yellow,
@@ -905,202 +955,219 @@ fn mat_water(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
 // ── 5: Fire ──
 
-// Fire density field (3D volume)
-fn fire_density(p: vec3<f32>, t: f32) -> f32 {
-    // Shape first: noise01 below never exceeds 1, so wherever `shape` is at or
-    // under the floor the density is exactly 0 and the 7 noise calls are waste.
-    let density_floor = 0.08;
-    let radial = length(vec2<f32>(p.x, p.z));
-    let height = (p.y + 1.0) * 0.5;
-    let vertical = smoothstep(-0.05, 0.15, height) * smoothstep(1.05, 0.5, height);
-    if vertical <= density_floor { return 0.0; }
+// Speeds are in flame heights per second: gas leaves the base at LIFT_OFF and
+// buoyancy keeps accelerating it.
+const FIRE_LIFT_OFF: f32 = 0.55;
+const FIRE_BUOYANCY: f32 = 2.6;
+// No part of the flame gets further than this from the axis.
+const FIRE_REACH: f32 = 0.62;
+// Light from soot falls off as exp(-SOOT_WIEN * (1/T - 1)); T = 1 is a ~1900 K
+// flame seen in red light (Wien: hc / (620 nm * k * 1900 K)).
+const SOOT_WIEN: f32 = 12.2;
 
-    // Boundary noise: distort the cone edge so it's ragged
-    let edge_noise = simplex3d(vec3<f32>(p.x * 4.0, p.y * 2.0 - t * 3.0, p.z * 4.0)) * 0.2
-                   + simplex3d(vec3<f32>(p.x * 8.0, p.y * 4.0 - t * 5.0, p.z * 8.0)) * 0.1;
-    // Kept positive: a negative radius flips the smoothstep below to 1 and leaves
-    // stray flames far outside the tip.
-    let cone_radius = max(mix(0.55, 0.05, height * height) + edge_noise, 0.001);
-    let shape = smoothstep(cone_radius, cone_radius * 0.15, radial) * vertical;
-    if shape <= density_floor { return 0.0; }
+/// Light from soot at `heat` (1 = ~1900 K). `ember` is its colour at heat 1;
+/// cooler soot is dimmer and redder (Wien's law, per channel).
+fn soot_glow(ember: vec3<f32>, heat: f32) -> vec3<f32> {
+    let inv_t = 1.0 / heat;
+    return pow(ember, vec3<f32>(inv_t)) * exp(-SOOT_WIEN * (inv_t - 1.0));
+}
 
-    // Fire rises: scroll Y upward
-    let scroll = vec3<f32>(p.x, p.y - t * 1.8, p.z);
+struct Flame {
+    soot: f32,  // glowing soot, 0..1
+    blue: f32,  // soot-free burning at the foot
+    heat: f32,  // temperature, 1 = ~1900 K
+};
 
-    // Strong turbulence warp — break up the shape
-    let warp = vec3<f32>(
-        simplex3d(scroll * 2.5 + vec3<f32>(t * 0.4, 0.0, 3.7)),
-        simplex3d(scroll * 2.0 + vec3<f32>(0.0, t * 0.25, 7.1)),
-        simplex3d(scroll * 2.5 + vec3<f32>(5.2, t * 0.35, 0.0))
-    );
-    let warped = scroll + warp * 0.5;
+/// The flame at `p` (unit space, y = -1 at the foot).
+fn fire_field(p: vec3<f32>, t: f32) -> Flame {
+    var f: Flame;
+    let h = (p.y + 1.0) * 0.5;
+    if h <= 0.0 || h >= 1.0 { return f; }
 
-    // FBM noise (4 octaves for detail)
-    let n1 = simplex3d(warped * 2.0) * 0.45;
-    let n2 = simplex3d(warped * 4.5 + vec3<f32>(5.2, 1.3, 2.8)) * 0.25;
-    let n3 = simplex3d(warped * 9.0 + vec3<f32>(1.7, 9.2, 4.1)) * 0.15;
-    let n4 = simplex3d(warped * 18.0 + vec3<f32>(3.1, 6.4, 8.7)) * 0.08;
-    let noise = n1 + n2 + n3 + n4;
+    // When did the gas now at height h leave the foot? Using that moment as the
+    // vertical noise coordinate makes every pattern ride up with the gas, and
+    // stretch into tongues as the gas speeds up.
+    let speed = sqrt(FIRE_LIFT_OFF * FIRE_LIFT_OFF + 2.0 * FIRE_BUOYANCY * h);
+    let born = t - (speed - FIRE_LIFT_OFF) / FIRE_BUOYANCY;
 
-    return max((noise * 0.5 + 0.5) * shape - density_floor, 0.0) * 3.0;
+    // The column sways more the higher it gets, and puffs: rings of vortices
+    // pinch it as they roll up.
+    let sway = vec2<f32>(
+        sin(born * 4.3) * 0.6 + sin(born * 7.9 + 1.3) * 0.4,
+        sin(born * 5.1 + 2.1) * 0.6 + sin(born * 9.2 + 0.4) * 0.4,
+    ) * 0.13 * h;
+    let puff = 1.0 + 0.22 * sin(born * 13.0) * smoothstep(0.1, 0.5, h);
+    let width = 0.50 * pow(1.0 - h, 0.6) * smoothstep(-0.14, 0.18, h) * puff;
+    let q = p.xz - sway;
+    let radial = length(q);
+    // 1 on the axis, 0 at the edge of a calm flame, negative outside
+    let body = 1.0 - radial / max(width, 0.02);
+    let ragged = mix(0.4, 2.1, h);
+    if body < -1.04 * ragged { return f; } // `lick` never exceeds 1.04
+
+    let n1 = simplex3d(vec3<f32>(q * 3.6, born * 3.4));
+    // Smaller eddies are carried around by the bigger one
+    let curl = q + vec2<f32>(n1, -n1) * 0.10;
+    let n2 = simplex3d(vec3<f32>(curl * 7.5, born * 6.5 + 7.3));
+    let n3 = simplex3d(vec3<f32>(curl * 16.0, born * 13.0 + 3.1));
+    let lick = n1 * 0.6 + n2 * 0.3 + n3 * 0.14;
+    // Fuel runs out on the way up: the axis goes cold too, so tips break off
+    let burn = body + lick * ragged - 1.25 * h * h - 2.0 * smoothstep(0.78, 1.0, h);
+    if burn <= 0.0 { return f; }
+
+    // Soot glows in thin sheets where fuel meets air, not evenly inside
+    let sheet = 1.0 - abs(n2 * 0.7 + n3 * 0.3);
+    f.soot = smoothstep(0.0, 0.5, burn) * mix(0.15, 1.0, sheet * sheet) * smoothstep(0.02, 0.24, h);
+    f.heat = mix(0.79, 1.08, smoothstep(0.0, 1.0, burn)) - 0.10 * h - 0.11 * (1.0 - sheet);
+    f.blue = smoothstep(0.17, 0.03, h) * smoothstep(0.0, 0.2, burn) * smoothstep(0.7, 0.2, burn);
+    return f;
+}
+
+/// Where a ray is within `r` of the y axis, clipped to `span`.
+fn clip_to_column(eye: vec3<f32>, dir: vec3<f32>, r: f32, span: vec2<f32>) -> vec2<f32> {
+    let a = dot(dir.xz, dir.xz);
+    let c = dot(eye.xz, eye.xz) - r * r;
+    if a < 1e-6 { return select(vec2<f32>(0.0), span, c < 0.0); }
+    let b = dot(eye.xz, dir.xz);
+    let disc = b * b - a * c;
+    if disc <= 0.0 { return vec2<f32>(0.0); }
+    let s = sqrt(disc);
+    return vec2<f32>(max(span.x, (-b - s) / a), min(span.y, (-b + s) / a));
 }
 
 fn mat_fire(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
-    // Tunable params
+    var r = empty_volume(n);
     let p_height_s   = max(mp(5u, 0u), 0.1);
     let p_density_s  = max(mp(5u, 1u), 0.0);
     let p_speed      = max(mp(5u, 2u), 0.0);
     let p_heat       = max(mp(5u, 3u), 0.0);
-    let p_blue_core  = clamp(mp(5u, 4u), 0.0, 1.0);
+    let p_blue_core  = max(mp(5u, 4u), 0.0);
     let p_brightness = max(mp(5u, 5u), 0.0);
     let p_hue        = mp(5u, 6u);
     let p_white_hot  = clamp(mp(5u, 7u), 0.0, 1.0);
-    let ts = t * p_speed;
 
-    // Hue-driven fire palette: dark glow → main hue → near-white at peak
-    let main_col = hue_sat(p_hue);
-    let bright_col = mix(main_col, vec3<f32>(1.0), p_white_hot);
-    let warm_col   = main_col * 0.7;
-    let glow_col   = main_col * 0.25;
+    // Colour of the soot at T = 1. The slider picks it as seen on screen, so
+    // take it back to light. White Hot lets the other channels catch up as the
+    // flame gets hotter.
+    let ember = max(pow(hue_sat(p_hue), vec3<f32>(2.2)), vec3<f32>(0.002 + 0.03 * p_white_hot));
+    let heat_scale = 0.88 + 0.12 * p_heat;
 
     let view_dir = normalize(wp - ep);
-    let span = march_span(ep, view_dir, 1.0);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let march_dist = t_far - t_near;
+    // Height stretches the flame, so march in the unstretched space
+    let stretch = vec3<f32>(1.0, p_height_s, 1.0);
+    let span = clip_to_column(ep, view_dir, FIRE_REACH, march_span(ep, view_dir, 1.0));
+    if span.y <= span.x { return r; }
 
-    let steps = 40;
-    let step_size = march_dist / f32(steps);
+    let burning = t * p_speed + seed;
+
+    // Start each pixel at a different depth: thin tongues would show the steps
+    // as stripes otherwise.
+    let offset = pixel_dither();
+    let steps = 64;
+    let step_size = (span.y - span.x) / f32(steps);
     var transmittance = 1.0;
-    var accum_color = vec3<f32>(0.0);
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = (ep + view_dir * (span.x + (f32(i) + offset) * step_size)) / stretch;
+        let flame = fire_field(p, burning);
+        if flame.soot + flame.blue <= 0.001 { continue; }
+        let soot = flame.soot * p_density_s;
 
-    for (var i = 0; i < 40; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        // Compress/extend the volume vertically based on height param
-        let local_pos = (ep + view_dir * ray_t) / vec3<f32>(1.0, p_height_s, 1.0);
-
-        let d = fire_density(local_pos, ts) * p_density_s;
-        if d > 0.001 {
-            let height = (local_pos.y + 1.0) * 0.5;
-
-            let temp = d * (1.0 - height * 0.4) * p_heat;
-            var fire_col: vec3<f32>;
-            if temp > 0.8 {
-                fire_col = mix(main_col, bright_col, clamp((temp - 0.8) / 0.4, 0.0, 1.0));
-            } else if temp > 0.5 {
-                fire_col = mix(warm_col, main_col, (temp - 0.5) / 0.3);
-            } else if temp > 0.2 {
-                fire_col = mix(glow_col, warm_col, (temp - 0.2) / 0.3);
-            } else {
-                fire_col = mix(vec3<f32>(0.0), glow_col, temp / 0.2);
-            }
-
-            // Blue core: contrasting hot center near base (kept as a separate look,
-            // independent of hue — set Blue Core = 0 for a pure single-color flame).
-            let blue_zone = smoothstep(0.3, 0.0, height) * smoothstep(0.3, 0.9, d);
-            fire_col = mix(fire_col, vec3<f32>(0.3, 0.5, 1.5), blue_zone * p_blue_core);
-
-            let extinct = d * 8.0 * step_size;
-            accum_color += fire_col * d * step_size * transmittance * 5.0 * p_brightness;
-            transmittance *= exp(-extinct);
-        }
-        if transmittance < 0.02 { break; }
+        let glow = soot_glow(ember, flame.heat * heat_scale);
+        let foot = vec3<f32>(0.01, 0.05, 0.20) * flame.blue * p_blue_core;
+        light += (glow * soot * 14.0 + foot * 3.0) * step_size * transmittance;
+        // A flame hides little of what is behind it
+        transmittance *= exp(-soot * 2.6 * step_size);
     }
 
-    let flicker = 0.88 + 0.12 * sin(ts * 15.0) * sin(ts * 9.3 + 1.7);
-    accum_color *= flicker;
-
-    r.albedo = vec3(0.0);
-    r.emission = accum_color;
-    r.metallic = 0.0;
+    r.emission = light * p_brightness;
     r.roughness = 0.8;
-    r.alpha = clamp((1.0 - transmittance) * 1.2, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    r.alpha = 1.0 - transmittance;
     return r;
 }
 
 // ── 6: Smoke ──
 
-fn smoke_density(p: vec3<f32>, t: f32) -> f32 {
-    // Shape first — see fire_density
-    let density_floor = 0.1;
-    let radial = length(vec2<f32>(p.x, p.z));
-    let shape = smoothstep(0.8, 0.2, radial) * smoothstep(0.0, 0.15, p.y) * smoothstep(1.0, 0.7, p.y);
-    if shape <= density_floor { return 0.0; }
 
-    let warp = vec3<f32>(
-        simplex3d(p * 1.5 + vec3<f32>(t * 0.1, 0.0, 3.7)),
-        simplex3d(p * 1.5 + vec3<f32>(0.0, t * 0.08, 7.3)),
-        simplex3d(p * 1.5 + vec3<f32>(5.2, t * 0.12, 0.0))
-    );
-    let warped = p + warp * 0.4;
-    let scroll = vec3<f32>(warped.x, warped.y - t * 0.6, warped.z);
-    let nn = simplex3d_fbm(scroll * 2.5, 4) * 0.5 + 0.5;
-    return max(nn * shape - density_floor, 0.0) * 1.5;
+// The plume widens as it draws in the air around it.
+const SMOKE_FOOT: f32 = 0.13;       // radius at the bottom
+const SMOKE_SPREAD: f32 = 0.27;     // radius gained per unit of height
+const SMOKE_REACH: f32 = 0.86;      // no smoke further than this from the axis
+const SMOKE_RISE: f32 = 1.5;        // how fast the eddies pass by
+
+/// Smoke at `p` (unit space, y = -1 at the foot). `fine` adds the small eddies;
+/// the shadow rays do without.
+fn smoke_density(p: vec3<f32>, t: f32, detail: f32, fine: bool) -> f32 {
+    let y = p.y + 0.96;
+    if y <= 0.0 { return 0.0; }
+    let width = SMOKE_FOOT + SMOKE_SPREAD * y;
+
+    // Eddies are as big as the plume is wide. Measuring height in plume widths
+    // (hence the log) makes them grow, and speed up, on the way.
+    let climb = log(width / SMOKE_FOOT) / SMOKE_SPREAD - t * SMOKE_RISE;
+    let sway = vec2<f32>(sin(climb * 0.55 + 1.0), sin(climb * 0.43 + 4.0)) * 0.16 * y;
+    let q = vec3<f32>((p.xz - sway) / width, climb).xzy;
+    let radial = length(q.xz);
+    if radial > 1.75 { return 0.0; }
+
+    let n1 = simplex3d(q * 0.75);
+    // Small eddies are carried around by the big one
+    let curled = q + vec3<f32>(n1, 0.4 * n1, -n1) * 0.45;
+    var puffs = n1 * 0.55 + (0.62 - 1.25 * abs(simplex3d(curled * 1.15 * detail + 5.3))) * 0.5;
+    if fine {
+        puffs += (0.6 - 1.2 * abs(simplex3d(curled * 2.6 * detail + 9.1))) * 0.26;
+        puffs += simplex3d(curled * 6.1 * detail + 2.7) * 0.10;
+    }
+
+    // It thins out and frays with height, and is gone before the mesh ends.
+    let age = clamp(y / 1.9, 0.0, 1.0);
+    let body = 0.62 - radial * 0.72 + puffs * mix(0.45, 0.95, age) - 0.25 * age;
+    let fade = smoothstep(1.0, 0.72, length(p)) * smoothstep(1.0, 0.55, age);
+    return smoothstep(0.0, mix(0.22, 0.6, age), body) * fade * smoothstep(0.0, 0.12, y);
 }
 
 fn mat_smoke(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
-    // Tunable params
+    var r = empty_volume(n);
     let p_density_s  = max(mp(6u, 0u), 0.0);
     let p_speed      = max(mp(6u, 1u), 0.0);
     let p_brightness = max(mp(6u, 2u), 0.0);
     let p_detail     = max(mp(6u, 3u), 0.1);
-    let tt = t * 0.5 * p_speed;
+    let drift = t * p_speed + seed;
 
-    // Ray-sphere intersection in world space for volumetric march
     let view_dir = normalize(wp - ep);
+    let span = clip_to_column(ep, view_dir, SMOKE_REACH, march_span(ep, view_dir, 1.0));
+    if span.y <= span.x { return r; }
 
-    let span = march_span(ep, view_dir, 1.0);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let march_dist = t_far - t_near;
+    let light_dir = SUN_DIR;
+    let sun = vec3<f32>(0.92, 0.89, 0.84);
+    let sky = vec3<f32>(0.16, 0.19, 0.25);
 
-    let steps = 32;
-    let step_size = march_dist / f32(steps);
+    let steps = 40;
+    let step_size = (span.y - span.x) / f32(steps);
+    let offset = pixel_dither();
     var transmittance = 1.0;
-    var accum_color = vec3<f32>(0.0);
-    let absorption = 5.0;
-    let light_dir = normalize(vec3<f32>(0.3, 1.0, 0.5));
-    let base_col = vec3<f32>(0.12, 0.13, 0.18);
-    let scatter_col = vec3<f32>(0.22, 0.25, 0.35);
-    let highlight_col = vec3<f32>(0.45, 0.48, 0.6);
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = ep + view_dir * (span.x + (f32(i) + offset) * step_size);
+        let d = smoke_density(p, drift, p_detail, true) * p_density_s;
+        if d <= 0.004 { continue; }
 
-    for (var i = 0; i < 32; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let local_pos = ep + view_dir * ray_t;
-
-        let d = smoke_density(local_pos * p_detail, tt) * p_density_s;
-        if d > 0.001 {
-            let extinct = d * absorption * step_size;
-            let tr_step = exp(-extinct);
-
-            let ls1 = smoke_density((local_pos + light_dir * 0.12) * p_detail, tt) * p_density_s;
-            let ls2 = smoke_density((local_pos + light_dir * 0.25) * p_detail, tt) * p_density_s;
-            let light_atten = exp(-(ls1 + ls2 * 0.5) * 2.5);
-
-            let lit_color = mix(base_col, mix(scatter_col, highlight_col, light_atten), light_atten * 0.8);
-            accum_color += lit_color * d * step_size * transmittance * 4.0 * p_brightness;
-            transmittance *= tr_step;
-        }
+        // What the sun has to get through to reach this puff
+        let shade = smoke_density(p + light_dir * 0.09, drift, p_detail, false) * 0.13
+                  + smoke_density(p + light_dir * 0.27, drift, p_detail, false) * 0.26;
+        let sunlit = exp(-shade * p_density_s * 9.0);
+        // Light bounces around in thick smoke, so it never goes black; the sky
+        // reaches the top better than the underside.
+        let lit = sun * mix(0.10, 0.62, sunlit) + sky * (0.75 + 0.35 * p.y);
+        let through = exp(-d * 11.0 * step_size);
+        light += lit * (1.0 - through) * transmittance;
+        transmittance *= through;
         if transmittance < 0.02 { break; }
     }
 
-    let alpha = (1.0 - transmittance) * 0.95;
-
-    r.albedo = vec3(0.0);
-    r.emission = accum_color;
-    r.metallic = 0.0;
+    r.emission = light * 0.55 * p_brightness;
     r.roughness = 0.9;
-    r.alpha = clamp(alpha, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    r.alpha = 1.0 - transmittance;
     return r;
 }
 
@@ -1387,13 +1454,59 @@ fn mat_neon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
 
 // ── 12: Shield ──
 
-fn hex_distance(p: vec2<f32>, scale: f32) -> vec2<f32> {
-    let s = vec2<f32>(1.0, 1.7320508); let ps = p * scale; let half_s = s * 0.5;
-    let a = ps - s * floor(ps / s + 0.5); let b = ps - half_s - s * floor((ps - half_s) / s + 0.5);
-    let da = abs(a); let db = abs(b);
-    let d_a = max(da.x * 1.5 + da.y * s.y, da.y * s.y * 2.0);
-    let d_b = max(db.x * 1.5 + db.y * s.y, db.y * s.y * 2.0);
-    return vec2<f32>(min(d_a, d_b), min(length(a), length(b)));
+struct HexCell {
+    edge: f32,          // 0 at the middle of the cell, 1 on its border
+    id: f32,            // 0..1, one value per cell
+};
+
+/// Tile the sphere with hexagons (plus 12 pentagons, as on a football), each
+/// icosahedron edge being `divisions` cells long.
+fn hex_on_sphere(n: vec3<f32>, divisions: f32) -> HexCell {
+    // The icosahedron's 12 corners are (0, ±A, ±B) and its rotations. The three
+    // closest to n span the face it is on.
+    let corner = vec2<f32>(0.5257311, 0.8506508);
+    var near = array<vec3<f32>, 3>();
+    var closeness = vec3<f32>(-2.0);
+    for (var i = 0u; i < 12u; i++) {
+        let signs = vec2<f32>(select(-1.0, 1.0, (i & 1u) == 0u), select(-1.0, 1.0, (i & 2u) == 0u));
+        let ab = corner * signs;
+        var c = vec3<f32>(0.0, ab.x, ab.y);
+        if i >= 8u { c = c.yzx; } else if i >= 4u { c = c.zxy; }
+        let d = dot(n, c);
+        if d > closeness.x {
+            closeness = vec3<f32>(d, closeness.xy);
+            near[2] = near[1]; near[1] = near[0]; near[0] = c;
+        } else if d > closeness.y {
+            closeness = vec3<f32>(closeness.x, d, closeness.y);
+            near[2] = near[1]; near[1] = c;
+        } else if d > closeness.z {
+            closeness.z = d;
+            near[2] = c;
+        }
+    }
+
+    // Position on the face as weights of its corners, counted in cells: these
+    // are cube coordinates of a hex grid (they add up to `divisions`).
+    let w = vec3<f32>(
+        dot(n, cross(near[1], near[2])),
+        dot(n, cross(near[2], near[0])),
+        dot(n, cross(near[0], near[1])),
+    );
+    let p = w / (w.x + w.y + w.z) * divisions;
+    var cell = round(p);
+    let off = abs(p - cell);
+    if off.x > off.y && off.x > off.z { cell.x = divisions - cell.y - cell.z; }
+    else if off.y > off.z { cell.y = divisions - cell.x - cell.z; }
+    else { cell.z = divisions - cell.x - cell.y; }
+
+    let d = p - cell;
+    var hex: HexCell;
+    hex.edge = max(abs(d.x - d.y), max(abs(d.y - d.z), abs(d.z - d.x)));
+    // Hash the middle of the cell in space: a cell lying across two faces gets
+    // the same id from both.
+    let middle = (near[0] * cell.x + near[1] * cell.y + near[2] * cell.z) / divisions;
+    hex.id = fract(sin(dot(middle, vec3<f32>(12.99, 78.23, 37.72))) * 43.76);
+    return hex;
 }
 
 fn mat_shield(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
@@ -1409,16 +1522,13 @@ fn mat_shield(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialRes
     let view_dir = normalize(ep - wp);
     let n_dot_v = max(dot(n, view_dir), 0.0);
 
-    let sphere_uv = vec2<f32>(atan2(n.x, n.z) / TAU + 0.5, n.y * 0.5 + 0.5);
-    let hex = hex_distance(sphere_uv, p_density);
-    let edge_glow = 1.0 - smoothstep(0.42, 0.5, hex.x);
-    let pulse = sin(ts * 2.0 + sphere_uv.y * 12.0) * 0.5 + 0.5;
+    let hex = hex_on_sphere(n, round(p_density * 0.5));
+    let edge_glow = smoothstep(0.84, 0.98, hex.edge) + 0.25 * pow(hex.edge, 6.0);
+    let pulse = sin(ts * 2.0 + n.y * 6.0) * 0.5 + 0.5;
     let pulse_glow = edge_glow * (0.3 + 0.7 * pulse) * p_glow;
 
     let fresnel = pow(1.0 - n_dot_v, 3.0);
-    let cell_id = floor(sphere_uv * p_density);
-    let ch = hash21(cell_id);
-    let cell_flicker = smoothstep(0.7, 1.0, sin(ts * 3.0 + ch * TAU) * 0.5 + 0.5) * 0.3;
+    let cell_flicker = smoothstep(0.7, 1.0, sin(ts * 3.0 + hex.id * TAU) * 0.5 + 0.5) * 0.3;
 
     let hit_phase = fract(ts * 0.3);
     let hit_n = vec2<f32>(sin(ts * 0.7) * 0.3, cos(ts * 0.5) * 0.3);
@@ -1509,52 +1619,41 @@ fn mat_dissolve(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32
 
 // ── 15: Lightning ──
 
-fn lightning_offset(y: f32, seed: f32, ts: f32) -> f32 {
-    var offset = 0.0; var amp = 0.2; var freq = 2.0;
-    for (var i = 0; i < 6; i++) {
-        let phase = hash11(seed * 7.13 + f32(i) * 3.7 + ts) * TAU;
-        offset += sin(y * freq * PI + phase) * amp; amp *= 0.6; freq *= 1.9;
+
+const BOLT_LINKS: i32 = 16;
+const TWIG_LINKS: i32 = 5;
+const TWIGS_PER_BOLT: i32 = 3;
+
+fn hash_pair(p: f32) -> vec2<f32> {
+    return vec2<f32>(hash11(p), hash11(p + 51.7)) - 0.5;
+}
+
+/// How far joint `i` of a bolt is off its axis: big bends first, then smaller
+/// ones on top, as if each half had been bent again.
+fn bolt_bend(i: f32, id: f32) -> vec2<f32> {
+    var bend = hash_pair(id + i * 1.37) * 0.07;
+    var span = 2.0;
+    var reach = 0.13;
+    for (var level = 0; level < 3; level++) {
+        let at = i / span;
+        let key = id + 7.9 * f32(level + 1);
+        bend += mix(hash_pair(key + floor(at) * 3.11), hash_pair(key + (floor(at) + 1.0) * 3.11), fract(at)) * reach;
+        span *= 2.0;
+        reach *= 1.75;
     }
-    let jitter_seed = floor(y * 16.0);
-    let jitter = (hash11(jitter_seed * 13.7 + seed + ts) - 0.5) * 0.06;
-    return offset + jitter;
+    return bend;
 }
 
-fn arc_brightness(p: vec2<f32>, s_y: f32, e_y: f32, seed: f32, ts: f32, thick: f32, xc: f32) -> f32 {
-    let y_norm = (p.y - s_y) / (e_y - s_y);
-    if y_norm < 0.0 || y_norm > 1.0 { return 0.0; }
-    let arc_x = xc + lightning_offset(y_norm, seed, ts);
-    let d = abs(p.x - arc_x);
-    let core = exp(-d * d / (thick * thick * 0.3)) * 1.5;
-    let glow = exp(-d * d / (thick * thick * 4.0)) * 0.6;
-    let outer = exp(-d * d / (thick * thick * 16.0)) * 0.2;
-    let end_fade = smoothstep(0.0, 0.05, y_norm) * smoothstep(1.0, 0.95, y_norm);
-    return (core + glow + outer) * end_fade;
-}
-
-// 3D arc sample: distance from sample point p (object-local) to a vertical
-// arc whose axis is at (xc, zc), with x/z perturbation along the y axis.
-// `y_extent` is half the active vertical range (e.g. 0.85 = arcs in y ∈ [-0.85, 0.85]).
-fn arc_brightness_3d(p: vec3<f32>, seed: f32, ts: f32, thick: f32, xc: f32, zc: f32, y_extent: f32, glow: f32) -> f32 {
-    let y_norm = (p.y + y_extent) / (2.0 * y_extent);
-    if y_norm < 0.0 || y_norm > 1.0 { return 0.0; }
-    let ox = lightning_offset(y_norm, seed, ts);
-    let oz = lightning_offset(y_norm, seed * 1.71 + 3.3, ts);
-    let dx = p.x - xc - ox;
-    let dz = p.z - zc - oz;
-    let d2 = dx * dx + dz * dz;
-    let core = exp(-d2 / (thick * thick * 0.25)) * 1.4;
-    let g    = exp(-d2 / (thick * thick * 3.0))  * glow;
-    let end_fade = smoothstep(0.0, 0.18, y_norm) * smoothstep(1.0, 0.82, y_norm);
-    return (core + g) * end_fade;
+/// Light from a channel the ray passes at `x` channel radii.
+fn bolt_light(x: f32, glow: f32) -> vec2<f32> {
+    // x = the white-hot channel, y = the air lit up around it
+    return vec2<f32>(exp(-x * x), glow * (0.9 * exp(-x * x * 0.06) + 0.35 / (1.0 + 0.05 * x * x)));
 }
 
 fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
-
-    // ── Tunable params (kind = 14) ──
-    let p_thick      = mp(14u, 0u);
-    let p_glow       = mp(14u, 1u);
+    var r = empty_volume(n);
+    let p_thick      = max(mp(14u, 0u), 0.001);
+    let p_glow       = max(mp(14u, 1u), 0.0);
     let p_arc_count  = clamp(mp(14u, 2u), 1.0, 6.0);
     let p_branch     = mp(14u, 3u);
     let p_y_range    = clamp(mp(14u, 4u), 0.3, 1.0);
@@ -1562,94 +1661,78 @@ fn mat_lightning(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> Material
     let p_hue        = clamp(mp(14u, 6u), 0.0, 1.0);
     let p_brightness = max(mp(14u, 7u), 0.0);
 
-    let arc_n = i32(p_arc_count + 0.5);
-
     let view_dir = normalize(wp - ep);
     let span = march_span(ep, view_dir, 1.0);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let march_dist = t_far - t_near;
+    if span.y <= span.x { return r; }
+    let eye = ep + view_dir * span.x;
 
-    let tt = t * p_speed;
-    let ts = floor(tt * 4.0) * 0.1;
+    // Several strikes a second, each down a channel of its own that dims until
+    // the next one.
+    let clock = t * p_speed * 4.0;
+    let strike = floor(clock) % 512.0;
+    let spent = fract(clock);
+    let flash = mix(1.0, 0.45, spent) * (0.85 + 0.15 * sin(spent * 40.0));
 
-    // 軸位置をシード生成 (最大 6 本だが arc_n まで使用)
-    var arc_xc: array<f32, 6>;
-    var arc_zc: array<f32, 6>;
-    var arc_seed: array<f32, 6>;
-    for (var i = 0; i < 6; i++) {
-        let s = f32(i) * 17.31 + 5.7;
-        arc_seed[i] = s;
-        arc_xc[i] = (hash11(s + 0.1) - 0.5) * 0.55;
-        arc_zc[i] = (hash11(s + 0.27) - 0.5) * 0.55;
-    }
-
-    let steps = 40;
-    let step_size = march_dist / f32(steps);
-    var transmittance = 1.0;
-    var accum = vec3<f32>(0.0);
-
-    for (var i = 0; i < 40; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t;
-
-        var total = 0.0;
-        for (var a = 0; a < 6; a++) {
-            if a >= arc_n { break; }
-            total += arc_brightness_3d(p, arc_seed[a], ts, p_thick, arc_xc[a], arc_zc[a], p_y_range, p_glow);
-            // 分岐 (枝)
-            for (var bi = 0; bi < 2; bi++) {
-                let bs = arc_seed[a] + f32(bi) * 23.17;
-                let bc = hash11(bs + ts * 3.0);
-                if bc < p_branch {
-                    let by = (hash11(bs + 1.0 + ts) - 0.5) * (p_y_range * 1.4);
-                    let by_norm = (by + p_y_range) / (2.0 * p_y_range);
-                    if by_norm > 0.1 && by_norm < 0.9 {
-                        let bx = arc_xc[a] + lightning_offset(by_norm, arc_seed[a], ts);
-                        let bz = arc_zc[a] + lightning_offset(by_norm, arc_seed[a] * 1.71 + 3.3, ts);
-                        let dx = p.x - bx;
-                        let dy = p.y - by;
-                        let dz = p.z - bz;
-                        let bd2 = dx * dx + dy * dy * 0.6 + dz * dz;
-                        total += exp(-bd2 / (p_thick * p_thick * 1.2)) * 0.5;
-                    }
-                }
-            }
+    let channel = p_thick * 0.38;
+    var light = vec2<f32>(0.0);
+    for (var a = 0; a < i32(p_arc_count + 0.5); a++) {
+        let id = hash11(f32(a) * 17.31 + strike * 0.713 + seed) * 200.0 + 1.0;
+        let axis = hash_pair(id + 0.3) * 0.55;
+        // Joints that grow a twig
+        var fork: array<i32, TWIGS_PER_BOLT>;
+        var fork_at: array<vec3<f32>, TWIGS_PER_BOLT>;
+        for (var b = 0; b < TWIGS_PER_BOLT; b++) {
+            let site = b * 4 + 2 + i32(hash11(id + f32(b) * 5.3) * 3.0);
+            fork[b] = select(-1, site, hash11(id + f32(b) * 9.7 + 2.0) < p_branch * 1.6);
         }
 
-        if total > 0.001 {
-            // Hue: 0 = warm violet, 0.5 = blue, 1 = teal cyan
-            let col_a = vec3<f32>(0.7, 0.3, 1.0);   // hue=0
-            let col_b = vec3<f32>(0.35, 0.55, 1.0); // hue=0.5
-            let col_c = vec3<f32>(0.4, 1.0, 0.95);  // hue=1
-            var base_col: vec3<f32>;
-            if p_hue < 0.5 {
-                base_col = mix(col_a, col_b, p_hue * 2.0);
-            } else {
-                base_col = mix(col_b, col_c, (p_hue - 0.5) * 2.0);
-            }
-            let white_mix = smoothstep(0.6, 2.5, total);
-            let core_col = mix(base_col, vec3<f32>(1.0), white_mix);
-
-            let extinct = total * 8.0 * step_size;
-            accum += core_col * total * step_size * transmittance * (5.0 * p_brightness);
-            transmittance *= exp(-extinct);
+        var nearest = 1e6;
+        var from_joint = vec3<f32>(0.0);
+        for (var i = 0; i <= BOLT_LINKS; i++) {
+            let f = f32(i);
+            let xz = axis + bolt_bend(f, id);
+            let joint = vec3<f32>(xz.x, p_y_range * (1.0 - 2.0 * f / f32(BOLT_LINKS)), xz.y);
+            if i > 0 { nearest = min(nearest, ray_to_segment(eye, view_dir, from_joint, joint).dist); }
+            for (var b = 0; b < TWIGS_PER_BOLT; b++) { if fork[b] == i { fork_at[b] = joint; } }
+            from_joint = joint;
         }
-        if transmittance < 0.02 { break; }
+        light += bolt_light(nearest / channel, p_glow);
+
+        // Twigs lean away and down, thinner and dimmer to the tip
+        for (var b = 0; b < TWIGS_PER_BOLT; b++) {
+            if fork[b] < 0 { continue; }
+            let key = id + 31.0 + f32(b) * 13.0;
+            let heading = hash11(key) * TAU;
+            let lean = mix(0.5, 1.1, hash11(key + 1.0));
+            let step = vec3<f32>(cos(heading) * lean, -1.0, sin(heading) * lean) * 0.085;
+            var closest = vec2<f32>(1e6, 0.0); // channel radii, dimming
+            var tail = fork_at[b];
+            for (var i = 0; i < TWIG_LINKS; i++) {
+                let kink = hash_pair(key + 3.0 + f32(i) * 2.3) * 0.11;
+                let tip = tail + step + vec3<f32>(kink.x, 0.0, kink.y);
+                let near = ray_to_segment(eye, view_dir, tail, tip);
+                let left = 1.0 - (f32(i) + near.along) / f32(TWIG_LINKS);
+                let x = near.dist / (channel * mix(0.3, 0.7, left));
+                if x < closest.x { closest = vec2<f32>(x, left); }
+                tail = tip;
+            }
+            light += bolt_light(closest.x, p_glow * 0.5) * closest.y * 0.7;
+        }
     }
+    // The glow has no edge of its own: let it die out before the mesh does.
+    light *= smoothstep(0.0, 0.9, span.y - span.x) * flash;
 
-    let flicker = 0.8 + 0.2 * sin(tt * 30.0) * sin(tt * 17.0 + 1.3);
-    accum *= flicker;
+    // Hue: 0 = warm violet, 0.5 = blue, 1 = teal cyan
+    let violet = vec3<f32>(0.7, 0.3, 1.0);
+    let blue = vec3<f32>(0.25, 0.45, 1.0);
+    let teal = vec3<f32>(0.3, 1.0, 0.95);
+    let air = select(mix(blue, teal, p_hue * 2.0 - 1.0), mix(violet, blue, p_hue * 2.0), p_hue < 0.5);
+    let hot = mix(air, vec3<f32>(1.0), 0.75);
 
-    r.albedo = vec3(0.0);
-    r.emission = accum;
-    r.metallic = 0.0;
+    r.emission = (hot * light.x * 3.2 + air * light.y * 0.9) * p_brightness;
     r.roughness = 0.3;
-    r.alpha = clamp((1.0 - transmittance) * 1.5, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    // Light barely blocks what is behind it, but white on white has to show
+    r.alpha = 1.0 - exp(-light.x * 1.6 - light.y * 0.5);
     return r;
 }
 
@@ -1892,12 +1975,12 @@ fn mat_ice(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult
 // ── 17: Cloud (volumetric) ──
 
 fn cloud_density(p: vec3<f32>, t: f32) -> f32 {
-    // Shape first — see fire_density
+    // Shape first: skip the noise wherever the floor would swallow it anyway
     let density_floor = 0.2;
     let shape = smoothstep(1.0, 0.3, length(p));
     if shape <= density_floor { return 0.0; }
 
-    let wind = vec3<f32>(t * 0.1, 0.0, t * 0.05);
+    let wind = vec3<f32>(t * 0.1, 0.0, t * 0.05) + seed;
     let pp = p + wind;
     let n1 = simplex3d(pp * 1.5) * 0.5;
     let n2 = simplex3d(pp * 3.0 + vec3(5.2, 1.3, 2.8)) * 0.25;
@@ -1957,99 +2040,114 @@ fn mat_cloud(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
 // ── 18: Explosion (volumetric) ──
 
-fn explosion_density(p: vec3<f32>, t: f32) -> vec2<f32> {
-    // Looping explosion: expand then fade
-    let phase = fract(t * 0.25);
-    let expand = 0.15 + phase * 0.8;
-    let fade = smoothstep(0.9, 1.0, phase);
 
-    // Shape first — see fire_density. `noise` below peaks at 0.93 + 0.5.
-    let density_floor = 0.08;
-    let noise_max = 1.43;
-    let radial = length(p);
-    let shell = smoothstep(expand + 0.15, expand * 0.3, radial)
-              * (1.0 - fade);
-    if shell * noise_max <= density_floor { return vec2(0.0); }
+struct Blast {
+    density: f32,
+    heat: f32,      // temperature, 1 = ~1900 K
+};
 
-    // Scale position by expansion
-    let pp = p / max(expand, 0.01);
+/// The fireball's outline: how far it has got, and how high it has risen.
+struct BlastFront {
+    radius: f32,
+    rise: f32,
+};
 
-    // Heavy turbulence — explosions are chaotic
-    let warp = vec3<f32>(
-        simplex3d(pp * 1.8 + vec3(t * 0.6, 0.0, 3.7)),
-        simplex3d(pp * 1.8 + vec3(0.0, t * 0.5, 7.1)),
-        simplex3d(pp * 1.8 + vec3(5.2, t * 0.4, 0.0))
-    );
-    let warped = pp + warp * 0.6;
+/// `phase` runs 0..1 from the detonation to the last wisp.
+fn blast_front(phase: f32, force: f32) -> BlastFront {
+    var f: BlastFront;
+    // Out fast, then held back by the air. Never past the mesh.
+    let grown = 1.0 - exp(-phase * 9.0 * force);
+    f.radius = 0.16 + 0.56 * grown + 0.06 * phase;
+    // Hot gas floats up once the blast has spent itself.
+    f.rise = 0.24 * phase * phase;
+    return f;
+}
 
-    // FBM noise
-    let n1 = simplex3d(warped * 1.5) * 0.5;
-    let n2 = simplex3d(warped * 3.0 + vec3(5.2, 1.3, 2.8)) * 0.25;
-    let n3 = simplex3d(warped * 6.0 + vec3(1.7, 9.2, 4.1)) * 0.12;
-    let n4 = simplex3d(warped * 12.0) * 0.06;
-    let noise = n1 + n2 + n3 + n4 + 0.5;
+/// `fine` adds the small folds; the shadow rays do without.
+fn blast_field(p: vec3<f32>, phase: f32, front: BlastFront, fine: bool) -> Blast {
+    var b: Blast;
+    let c = p - vec3<f32>(0.0, front.rise, 0.0);
+    let radial = length(c) / front.radius;
+    if radial > 1.45 { return b; }
 
-    let density = max(noise * shell - density_floor, 0.0) * 3.0;
+    // Lumps ride out with the gas: look them up in fireball radii, and let the
+    // pattern roll outwards as it ages. |noise| gives round lumps with sharp
+    // creases between them.
+    let q = c / front.radius * (1.0 - 0.25 * phase) + seed;
+    let churn = vec3<f32>(0.0, phase * 2.2, phase * 1.1);
+    let n1 = simplex3d(q * 1.1 - churn);
+    let curled = q + vec3<f32>(n1, -n1, 0.6 * n1) * 0.14;
+    let big = abs(simplex3d(curled * 1.9 - churn * 1.4 + 5.2));
+    var lumps = n1 * 0.32 + (big * 2.0 - 0.7) * 0.42;
+    var crease = big;
+    if fine {
+        let small = abs(simplex3d(curled * 4.3 - churn * 2.0 + 1.7));
+        lumps += (small * 2.0 - 0.7) * 0.20;
+        lumps += (abs(simplex3d(curled * 9.5 - churn * 3.0 + 9.2)) * 2.0 - 0.7) * 0.09;
+        crease = min(big, small * 0.8 + 0.1);
+    }
 
-    // Temperature: hot core, cool edges, cools over time
-    let core_heat = exp(-radial * radial / (expand * expand) * 2.0);
-    let temp = core_heat * (1.0 - phase * 0.7) * noise;
+    // It frays as it ages: the threshold climbs until nothing is left.
+    let wear = smoothstep(0.3, 1.0, phase);
+    let body = 1.0 - radial + lumps * mix(0.34, 0.6, phase) - 1.2 * wear * wear;
+    b.density = smoothstep(0.0, mix(0.10, 0.55, phase), body) * smoothstep(1.0, 0.85, phase);
 
-    return vec2(density, temp);
+    // The skin cools first, and the creases last: they look in on hotter gas.
+    let depth = clamp(body * 1.6, 0.0, 1.0);
+    b.heat = mix(0.74, 1.10, depth) + 0.30 * smoothstep(0.34, 0.0, crease)
+           + 0.40 * exp(-phase * 16.0) - 0.95 * phase - 0.12 * max(c.y, 0.0);
+    return b;
 }
 
 fn mat_explosion(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
-    // Tunable params
+    var r = empty_volume(n);
     let p_force = max(mp(18u, 0u), 0.1);
     let p_heat  = max(mp(18u, 1u), 0.0);
     let p_speed = max(mp(18u, 2u), 0.0);
     let p_smoke = clamp(mp(18u, 3u), 0.0, 2.0);
-    let ts = t * p_speed;
+    // Goes off every 4 seconds at speed 1
+    let phase = fract(t * p_speed * 0.25);
+    let front = blast_front(phase, p_force);
 
     let view_dir = normalize(wp - ep);
     let span = march_span(ep, view_dir, 1.0);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let steps = 40;
-    let step_size = (t_far - t_near) / f32(steps);
+    if span.y <= span.x { return r; }
+
+    let ember = pow(vec3<f32>(1.0, 0.52, 0.14), vec3<f32>(2.2));
+    let heat_scale = 0.88 + 0.12 * p_heat;
+    let light_dir = SUN_DIR;
+
+    let steps = 48;
+    let step_size = (span.y - span.x) / f32(steps);
+    let offset = pixel_dither();
     var transmittance = 1.0;
-    var accum = vec3<f32>(0.0);
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = ep + view_dir * (span.x + (f32(i) + offset) * step_size);
+        let blast = blast_field(p, phase, front, true);
+        if blast.density <= 0.004 { continue; }
 
-    for (var i = 0; i < 40; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let local = (ep + view_dir * ray_t) / p_force;
-        let dt = explosion_density(local, ts);
-        let d = dt.x;
-        let temp = dt.y * p_heat;
-        if d > 0.001 {
-            var col: vec3<f32>;
-            if temp > 0.8 { col = mix(vec3(1.0, 0.85, 0.3), vec3(1.0, 0.98, 0.9), clamp((temp - 0.8) / 0.3, 0.0, 1.0)); }
-            else if temp > 0.5 { col = mix(vec3(1.0, 0.4, 0.0), vec3(1.0, 0.85, 0.3), (temp - 0.5) / 0.3); }
-            else if temp > 0.2 { col = mix(vec3(0.6, 0.08, 0.0), vec3(1.0, 0.4, 0.0), (temp - 0.2) / 0.3); }
-            else {
-                // Cool = dark smoke
-                col = mix(vec3(0.03, 0.02, 0.02) * p_smoke, vec3(0.6, 0.08, 0.0), temp / 0.2);
-            }
+        let heat = max(blast.heat * heat_scale, 0.3);
+        let glow = soot_glow(ember, heat) * 9.0;
+        // Soot that has stopped glowing is smoke: the slider thins it out.
+        let burning = smoothstep(0.62, 0.85, heat);
+        let d = blast.density * mix(p_smoke, 1.0, burning);
 
-            accum += col * d * step_size * transmittance * 5.0;
-            transmittance *= exp(-d * 7.0 * step_size);
-        }
+        // Smoke lit from above, and by the fire inside
+        let shade = blast_field(p + light_dir * 0.07, phase, front, false).density * 0.35
+                  + blast_field(p + light_dir * 0.20, phase, front, false).density * 0.65;
+        let smoke = vec3<f32>(0.10, 0.092, 0.085) * mix(0.10, 1.0, exp(-shade * 3.5))
+                  + vec3<f32>(0.010, 0.012, 0.016) * (1.0 + p.y);
+
+        let through = exp(-d * 16.0 * step_size);
+        light += (glow + smoke) * (1.0 - through) * transmittance;
+        transmittance *= through;
         if transmittance < 0.02 { break; }
     }
 
-    let flicker = 0.9 + 0.1 * sin(ts * 20.0) * sin(ts * 13.0 + 2.1);
-    accum *= flicker;
-
-    r.albedo = vec3(0.0);
-    r.emission = accum;
-    r.metallic = 0.0;
+    r.emission = light;
     r.roughness = 0.8;
-    r.alpha = clamp((1.0 - transmittance) * 1.1, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    r.alpha = 1.0 - transmittance;
     return r;
 }
 
@@ -2100,7 +2198,7 @@ fn mat_tornado(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialRe
     let p_density_s  = max(mp(19u, 1u), 0.0);
     let p_twist      = max(mp(19u, 2u), 0.1);
     let p_brightness = max(mp(19u, 3u), 0.0);
-    let ts = t * p_speed;
+    let ts = t * p_speed + seed;
 
     let view_dir = normalize(wp - ep);
     let span = march_span(ep, view_dir, 1.0);
@@ -2286,15 +2384,46 @@ fn mat_slash(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) 
     return r;
 }
 
-// ── 24: Blood — spraying / spurting droplets (volumetric) ──
-//
-// Particles emanate from origin in a cone of `spread` half-angle, with
-// velocity `speed` and gravity pulling them down. Each particle is a
-// small drop with a thin trail along its velocity direction. The bounding
-// sphere is a fixed radius; particles fade out beyond it or when they age.
+// ── 24: Blood — jets that arc over and break into drops ──
+
+const BLOOD_JETS: i32 = 6;
+const BLOOD_LINKS: i32 = 8;     // straight pieces each jet's arc is made of
+const BLOOD_DROPS: i32 = 14;    // loose drops around the jets
+const BLOOD_FLIGHT: f32 = 1.1;  // seconds a drop is followed
+const BLOOD_DRAG: f32 = 1.8;    // how quickly the air slows it, per second
+
+/// How far something launched at speed 1 has got after `age` seconds.
+fn blood_travel(age: f32) -> f32 {
+    return (1.0 - exp(-BLOOD_DRAG * age)) / BLOOD_DRAG;
+}
+
+/// The liquid surface nearest to the eye.
+struct Splash {
+    cover: f32,             // how much of the pixel it fills
+    depth: f32,
+    normal: vec3<f32>,
+    thickness: f32,
+};
+
+/// Lay a round piece of liquid (`radius` around the segment a-b) into `s`.
+fn splash_piece(s: Splash, eye: vec3<f32>, dir: vec3<f32>, a: vec3<f32>, b: vec3<f32>, near: Approach, radius: f32) -> Splash {
+    let soft = near.depth * pixel_angle;
+    let cover = smoothstep(radius + soft, radius - soft, near.dist) * smoothstep(0.0, soft + 1e-4, radius);
+    if cover <= 0.0 { return s; }
+    let bulge = sqrt(max(radius * radius - near.dist * near.dist, 0.0));
+    var out = s;
+    let depth = near.depth - bulge;
+    if s.cover < 0.05 || (cover > 0.4 && depth < s.depth) {
+        out.depth = depth;
+        out.normal = normalize(eye + dir * depth - mix(a, b, near.along) - dir * 1e-4);
+        out.thickness = bulge;
+    }
+    out.cover = 1.0 - (1.0 - s.cover) * (1.0 - cover);
+    return out;
+}
 
 fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
+    var r = empty_volume(n);
     let p_hue        = clamp(mp(24u, 0u), 0.85, 1.15);
     let p_density    = max(mp(24u, 1u), 0.0);
     let p_speed      = max(mp(24u, 2u), 0.05);
@@ -2306,95 +2435,83 @@ fn mat_blood(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
 
     let view_dir = normalize(wp - ep);
     let span = march_span(ep, view_dir, volume_reach);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let march_dist = t_far - t_near;
+    if span.y <= span.x { return r; }
 
-    let steps = 28;
-    let step_size = march_dist / f32(steps);
-    var transmittance = 1.0;
-    var accum = vec3<f32>(0.0);
+    let launch = p_speed * 3.2;
+    let pull = vec3<f32>(0.0, -p_gravity * 1.1, 0.0);
+    let size = p_drop * 0.75 * sqrt(p_density);
+    let cos_widest = cos(p_spread * 1.45);
+    // Nothing has left yet before t = 0
+    let oldest = min(t, BLOOD_FLIGHT);
+    var splash: Splash;
 
-    let base_col   = hue_sat(p_hue) * vec3<f32>(0.5, 0.04, 0.05);
-    let bright_col = hue_sat(p_hue);
+    for (var j = 0; j < BLOOD_JETS; j++) {
+        let key = f32(j) * 7.13 + seed;
+        let around = hash11(key) * TAU;
+        let up = mix(1.0, cos_widest, hash11(key + 3.1));
+        let push = launch * mix(0.65, 1.15, hash11(key + 5.7));
 
-    // Each jet draws a continuous line from origin to its current "head" along
-    // a parabolic trajectory. Two overlapping streams per jet (phase-offset by
-    // 0.5) keep visuals smooth across resets — one fading, one growing.
-    let jets = 6;
-    let life_t = 1.4;
-    let v_init = p_speed * 1.6;
-    let g = p_gravity * 3.5;
-    // Trail shapes the stream: 0=narrow whip, 1=fat sausage
-    let connect = mix(0.7, 1.6, p_trail);
-    // Subtle heartbeat pulsing
-    let pulse = 0.85 + 0.15 * sin(t * p_speed * 5.0);
+        var tail = vec3<f32>(0.0);
+        for (var i = 1; i <= BLOOD_LINKS; i++) {
+            // A drop `age` seconds out flies the way the wound pointed then
+            let age = oldest * f32(i) / f32(BLOOD_LINKS);
+            let left_at = t - age;
+            let turn = around + 0.30 * sin(left_at * 6.0 + key);
+            let tilt = clamp(up + 0.10 * sin(left_at * 8.3 + key * 2.0), -1.0, 1.0);
+            let out = sqrt(1.0 - tilt * tilt);
+            let head = vec3<f32>(cos(turn) * out, tilt, sin(turn) * out) * push * blood_travel(age) + pull * age * age;
 
-    for (var i = 0; i < 28; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t;
-
-        var density = 0.0;
-        for (var j = 0; j < 6; j++) {
-            let fj = f32(j);
-            let theta = hash11(fj * 7.13) * TAU;
-            let cos_max = cos(p_spread * 1.45);
-            let cosp = mix(1.0, cos_max, hash11(fj * 11.7 + 0.31));
-            let sinp = sqrt(max(1.0 - cosp * cosp, 0.0));
-            let dir = vec3<f32>(cos(theta) * sinp, cosp, sin(theta) * sinp);
-
-            let jet_offset = fj * 0.137;
-
-            // Two overlapping streams per jet (staggered by 0.5 in phase)
-            for (var s = 0; s < 2; s++) {
-                let phase = fract(t * p_speed * 0.5 + jet_offset + f32(s) * 0.5);
-                let age = phase * life_t;
-                let head = dir * v_init * age
-                         - vec3<f32>(0.0, g * age * age * 0.5, 0.0);
-
-                // Distance from p to the line segment (origin → head)
-                let ab = head;
-                let ap = p;
-                let denom = max(dot(ab, ab), 1e-6);
-                let proj_t = clamp(dot(ap, ab) / denom, 0.0, 1.0);
-                let closest = ab * proj_t;
-                let d_vec = ap - closest;
-                let d2 = dot(d_vec, d_vec);
-
-                // Stream radius: thicker near origin, thin near the head;
-                // breaks up further out (smaller radius).
-                let along_norm = proj_t;  // 0 at origin, 1 at head
-                let radius_along = mix(p_drop * 1.3, p_drop * 0.5, along_norm) * connect;
-                let intensity = exp(-d2 / (radius_along * radius_along));
-
-                // Stream lifetime envelope: visible while phase 0.05..0.85
-                let env = smoothstep(0.0, 0.06, phase)
-                        * (1.0 - smoothstep(0.7, 1.0, phase));
-
-                density += intensity * env;
-            }
+            let near = ray_to_segment(ep, view_dir, tail, head);
+            // The jet comes in beats, thins as it stretches and then beads up
+            let flown = oldest * (f32(i) - 1.0 + near.along) / f32(BLOOD_LINKS);
+            let moment = t - flown;
+            let beat = 0.75 + 0.35 * sin(moment * p_speed * 9.0 + key);
+            let beads = sin(moment * 46.0 + key * 3.0) * 0.6 + sin(moment * 71.0 + key) * 0.4;
+            let broken = smoothstep(0.10 + 0.5 * p_trail, 0.55 + 0.6 * p_trail, flown / BLOOD_FLIGHT);
+            let radius = size * mix(1.15, 0.75, flown / BLOOD_FLIGHT) * beat
+                * mix(1.0 + 0.25 * beads, max(beads, 0.0) * 1.5, broken);
+            splash = splash_piece(splash, ep, view_dir, tail, head, near, radius);
+            tail = head;
         }
-
-        density = density * p_density * pulse;
-        if density > 0.001 {
-            let core_mix = smoothstep(0.5, 2.5, density);
-            let col = mix(base_col, bright_col, core_mix);
-            let extinct = density * 7.0 * step_size;
-            accum += col * density * step_size * transmittance * 4.0 * p_brightness;
-            transmittance *= exp(-extinct);
-        }
-        if transmittance < 0.02 { break; }
     }
 
-    r.albedo = vec3<f32>(0.0);
-    r.emission = accum;
-    r.metallic = 0.0;
+    for (var j = 0; j < BLOOD_DROPS; j++) {
+        let key = f32(j) * 3.77 + 60.0 + seed;
+        // Each drop is thrown again when its flight is over
+        let clock = t / BLOOD_FLIGHT + hash11(key + 8.0);
+        let age = fract(clock) * BLOOD_FLIGHT;
+        if age > t { continue; }
+        let toss = key + floor(clock) % 64.0 * 1.9;
+        let around = hash11(toss) * TAU;
+        let up = mix(1.0, cos_widest, hash11(toss + 3.1));
+        let out = sqrt(1.0 - up * up);
+        let v = vec3<f32>(cos(around) * out, up, sin(around) * out) * launch * mix(0.5, 1.35, hash11(toss + 5.7));
+        let head = v * blood_travel(age) + pull * age * age;
+        // Fast drops are drawn out along their way
+        let back = head - (v * exp(-BLOOD_DRAG * age) + 2.0 * pull * age) * (0.008 + 0.035 * p_trail);
+        let near = ray_to_segment(ep, view_dir, back, head);
+        let radius = size * mix(0.25, 0.8, hash11(toss + 9.4)) * mix(0.5, 1.0, near.along);
+        splash = splash_piece(splash, ep, view_dir, back, head, near, radius);
+    }
+    if splash.cover <= 0.0 { return r; }
+
+    // Blood is dark where it is deep, and lets red through where it is thin.
+    let tint = pow(hue_sat(p_hue), vec3<f32>(2.2));
+    let deep = tint * vec3<f32>(0.10, 0.03, 0.04) + vec3<f32>(0.006, 0.0, 0.0);
+    let thin = tint * vec3<f32>(0.42, 0.10, 0.10);
+    let light_dir = SUN_DIR;
+    let facing = max(dot(splash.normal, -view_dir), 0.0);
+    let lit = 0.35 + 0.75 * max(dot(splash.normal, light_dir) * 0.6 + 0.4, 0.0);
+    let glint = pow(max(dot(splash.normal, normalize(light_dir - view_dir)), 0.0), 70.0) * 0.9;
+    let rim = pow(1.0 - facing, 4.0) * 0.06;
+    let body = mix(thin, deep, smoothstep(0.0, 0.05, splash.thickness)) * lit;
+
+    // Drops leave the mesh's reach: fade them before it cuts them.
+    let away = length(ep + view_dir * splash.depth);
+    let cover = splash.cover * smoothstep(volume_reach, volume_reach - 0.2, away);
+    r.emission = (body + glint + rim) * p_brightness * cover;
     r.roughness = 0.3;
-    r.alpha = clamp((1.0 - transmittance) * 1.4, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    r.alpha = cover;
     return r;
 }
 
@@ -2469,33 +2586,32 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
 
 // ── 26: Aura — radiant surrounding energy (volumetric) ──
 
-fn aura_density(p: vec3<f32>, t: f32, p_density: f32, p_wave: f32) -> f32 {
-    let r2 = dot(p, p);
-    let r = sqrt(r2);
-    let shell = smoothstep(1.4, 0.85, r) * smoothstep(0.5, 0.85, r);
 
-    let phi = atan2(p.x, p.z);
-    let height = p.y;
-    let streak = sin(phi * 6.0 + t * 3.0 + height * 8.0) * 0.5 + 0.5;
-    let stream_mask = mix(1.0, streak, clamp(p_wave * 0.3, 0.0, 1.0));
+/// Energy streaming up a hollow, flame-shaped sheet. `p` is in units of the
+/// Radius slider; x = brightness, y = 0 on the outside .. 1 on the inside.
+fn aura_field(p: vec3<f32>, dir: vec3<f32>, t: f32, wave: f32) -> vec2<f32> {
+    let h = (p.y + 0.93) / 1.86;
+    if h <= 0.0 || h >= 1.0 { return vec2<f32>(0.0); }
+    let radial = length(p.xz);
+    let calm = 0.60 * smoothstep(-0.30, 0.26, h) * pow(1.0 - h, 0.36);
+    if abs(radial - calm) > 0.42 { return vec2<f32>(0.0); }
 
-    // Shape first — see fire_density
-    let density_floor = 0.05;
-    let shape = shell * stream_mask * p_density;
-    if shape <= density_floor { return 0.0; }
-
-    let warp = vec3<f32>(
-        simplex3d(p * 1.5 + vec3<f32>(t * 0.3, 0.0, 1.7)),
-        simplex3d(p * 1.5 + vec3<f32>(0.0, t * 0.4, 4.7)),
-        simplex3d(p * 1.5 + vec3<f32>(3.1, t * 0.2, 0.0)),
-    );
-    let nn = simplex3d(p * 3.0 + warp * 0.5 + vec3<f32>(0.0, -t * 1.2, 0.0)) * 0.5 + 0.5;
-
-    return max(nn * shape - density_floor, 0.0) * 2.0;
+    // Tongues run up the sheet, small ones faster than big ones
+    let big = simplex3d(vec3<f32>(p.xz * 2.4, p.y * 1.0 - t * 1.3).xzy);
+    let small = simplex3d(vec3<f32>(p.xz * 5.2 + big * 0.35, p.y * 1.7 - t * 2.6).xzy + 5.1);
+    let lick = (big * 0.65 + small * 0.35) * wave;
+    let gap = radial - calm * (1.0 + 0.15 * lick * (0.4 + h));
+    let sheet = select(exp(gap * 11.0), exp(-gap * 13.0), gap > 0.0);
+    // Near the top the sheet tears into separate tongues
+    let torn = smoothstep(0.0, 0.5, 1.0 - h + 0.32 * lick - 0.12) * smoothstep(0.0, 0.22, h);
+    let flow = mix(1.0, smoothstep(-0.55, 0.75, small + 0.4 * big), clamp(wave * 0.6, 0.0, 1.0));
+    // Seen face on the sheet is thin: what it surrounds stays visible
+    let face_on = abs(dot(p.xz / max(radial, 1e-3), dir.xz));
+    return vec2<f32>(sheet * torn * flow * mix(1.0, 0.16, face_on), smoothstep(0.06, -0.16, gap));
 }
 
 fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult {
-    var r: MaterialResult;
+    var r = empty_volume(n);
     let p_hue        = clamp(mp(26u, 0u), 0.0, 1.0);
     let p_intensity  = max(mp(26u, 1u), 0.0);
     let p_speed      = max(mp(26u, 2u), 0.0);
@@ -2504,49 +2620,34 @@ fn mat_aura(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResul
     let p_pulse      = max(mp(26u, 5u), 0.0);
     let p_wave       = max(mp(26u, 6u), 0.0);
     let p_brightness = max(mp(26u, 7u), 0.0);
-    let ts = t * p_speed;
+    let ts = t * p_speed + seed;
 
     let view_dir = normalize(wp - ep);
-    let span = march_span(ep, view_dir, p_radius);
-    if span.y <= span.x { return empty_volume(n); }
-    let t_near = span.x;
-    let t_far = span.y;
-    let march_dist = t_far - t_near;
+    // Nothing of the sheet gets further than this from the axis
+    let span = clip_to_column(ep, view_dir, 0.95 * p_radius, march_span(ep, view_dir, p_radius));
+    if span.y <= span.x { return r; }
 
-    let steps = 28;
-    let step_size = march_dist / f32(steps);
-    var transmittance = 1.0;
-    var accum = vec3<f32>(0.0);
-
-    let main_col = hue_sat(p_hue);
-    let bright_col = mix(main_col, vec3<f32>(1.0), 0.5);
-
+    let main_col = pow(hue_sat(p_hue), vec3<f32>(2.2)) + 0.02;
+    let bright_col = mix(main_col, vec3<f32>(1.0), 0.14);
     let pulse = 0.85 + 0.15 * sin(ts * 4.0 * p_pulse) * sin(ts * 2.7 * p_pulse + 1.3);
 
-    for (var i = 0; i < 28; i++) {
-        let ray_t = t_near + (f32(i) + 0.5) * step_size;
-        let p = ep + view_dir * ray_t;
-        let d = aura_density(p, ts, p_density, p_wave);
-        if d > 0.001 {
-            let r_local = length(p);
-            let inner = smoothstep(1.0, 0.7, r_local);
-            let col = mix(main_col, bright_col, inner);
-            accum += col * d * step_size * transmittance * 4.5 * p_intensity * pulse;
-            transmittance *= exp(-d * 4.0 * step_size);
-        }
-        if transmittance < 0.02 { break; }
+    let steps = 36;
+    let step_size = (span.y - span.x) / f32(steps) / p_radius;
+    let offset = pixel_dither();
+    var amount = 0.0;
+    var light = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = ep / p_radius + view_dir * (span.x / p_radius + (f32(i) + offset) * step_size);
+        let sheet = aura_field(p, view_dir, ts, p_wave);
+        let d = sheet.x * p_density * step_size;
+        amount += d;
+        light += mix(main_col, bright_col, sheet.y) * d;
     }
 
-    accum *= p_brightness;
-
-    r.albedo = vec3<f32>(0.0);
-    r.emission = accum;
-    r.metallic = 0.0;
+    r.emission = light * 3.4 * p_intensity * p_brightness * pulse;
     r.roughness = 0.5;
-    r.alpha = clamp((1.0 - transmittance) * 1.3, 0.0, 1.0);
-    r.normal = n;
-    r.is_emissive_only = true;
-    r.is_premultiplied = true;
+    // Energy hides little of what it surrounds
+    r.alpha = 1.0 - exp(-amount * 2.6);
     return r;
 }
 
@@ -2670,6 +2771,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         own_params = array<vec4<f32>, 2>(in.params_lo, in.params_hi);
     }
     volume_reach = in.layer2.w;
+    seed = in.seed * SEED_SPREAD;
+    pixel = in.clip_position.xy;
+    pixel_angle = length(dpdx(normalize(wp - ep)));
     var mat = dispatch_material(k, wp, wn, ep, t, uv, in.object_center, in.object_radii);
 
     // Optional secondary layer (layer2.x = kind, -1 = none; layer2.y = alpha mix)

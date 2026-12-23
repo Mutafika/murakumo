@@ -1468,6 +1468,7 @@ impl SceneApp for GalleryApp {
                     },
                     layer,
                     params: None,
+                    seed: 0.0,
                 });
             }
 
@@ -1485,6 +1486,7 @@ impl SceneApp for GalleryApp {
                         },
                         layer: LayerInstance::none(),
                         params: None,
+                        seed: 0.0,
                     });
                 }
             }
@@ -1499,6 +1501,7 @@ impl SceneApp for GalleryApp {
                         instance: build_instance(i, self.time),
                         layer: LayerInstance::none(),
                         params: None,
+                        seed: 0.0,
                     });
                 }
             }
