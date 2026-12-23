@@ -25,7 +25,8 @@ const HALO_GAIN: f32 = 0.22;
 const HALO_FALLOFF: f32 = 2.5;
 /// 尾へ向かう明るさの落ち方。
 const TAIL_FALLOFF: f32 = 1.6;
-/// 芯を白く飛ばす割合。
+/// 芯を白く飛ばす割合。 明るさ 1 未満の粒はその分だけ色を残す (暗い火の粉や
+/// 広い光が灰色にならないように)。
 const WHITE_HOT: f32 = 0.65;
 const EPS: f32 = 1e-5;
 
@@ -96,7 +97,7 @@ fn fs_main(in: SparkVarying) -> @location(0) vec4<f32> {
     let halo = pow(1.0 - d, HALO_FALLOFF) * HALO_GAIN;
 
     let base = mix(in.color.rgb, in.tail_color, in.local.z);
-    let hot = mix(base, vec3<f32>(1.0), core * fall * WHITE_HOT);
+    let hot = mix(base, vec3<f32>(1.0), core * fall * WHITE_HOT * min(in.color.a, 1.0));
     let rgb = (hot * core + base * halo) * fall * in.color.a;
     let lum = clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
     // 透明ウィンドウの合成は sRGB の値のまま行われる。 linear の明るさで隠すと
