@@ -4,6 +4,8 @@
 //! 16bit 浮動小数の面に足し込み、 強い光ほど広くにじませてから、 フィルムのように
 //! 頭打ちにする。 使い方は [`EmberPass`](crate::EmberPass)。
 
+use crate::gpu::{begin_pass, create_buffer, create_target};
+
 const SHADER_SRC: &str = concat!(include_str!("../shaders/srgb.wgsl"), include_str!("../shaders/glow.wgsl"));
 /// 光を貯める面の形式。
 pub const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -179,6 +181,7 @@ impl GlowPass {
     }
 
     /// 光を貯める面を空にして開く。 ここに [`LIGHT_FORMAT`] のパイプラインで加算する。
+    /// 煙のように下を隠す物は、 隠す量を alpha に入れる。
     pub fn begin<'e>(
         &mut self,
         device: &wgpu::Device,
@@ -190,14 +193,14 @@ impl GlowPass {
             self.targets = Some(self.create_targets(device, size));
         }
         let light = &self.targets.as_ref().expect("直前に作った").light;
-        begin_pass(encoder, "murakumo_glow_light", light, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+        begin_pass(encoder, "murakumo_glow_light", &[light], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
     }
 
     /// 貯めた光をにじませる。 [`begin`](Self::begin) の pass を閉じてから呼ぶ。
     pub fn blur(&self, encoder: &mut wgpu::CommandEncoder) {
         let Some(t) = &self.targets else { return };
         let mut step = |label, pipeline, from: usize, to: usize, load| {
-            let mut pass = begin_pass(encoder, label, &t.levels[to], load);
+            let mut pass = begin_pass(encoder, label, &[&t.levels[to]], load);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &t.read[from], &[]);
             pass.draw(0..3, 0..1);
@@ -228,20 +231,7 @@ impl GlowPass {
     }
 
     fn create_targets(&self, device: &wgpu::Device, size: (u32, u32)) -> Targets {
-        let view = |label, (width, height): (u32, u32)| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: LIGHT_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
+        let view = |label, size| create_target(device, label, size, LIGHT_FORMAT);
         let light = view("murakumo_glow_light", size);
         let levels: Vec<_> = (1..=LEVELS)
             .map(|i| view("murakumo_glow_level", ((size.0 >> i).max(1), (size.1 >> i).max(1))))
@@ -269,36 +259,4 @@ impl GlowPass {
         });
         Targets { size, light, levels, read, composite }
     }
-}
-
-/// 1 枚の面だけに描く pass を開く。
-pub(crate) fn begin_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
-    label: &str,
-    view: &wgpu::TextureView,
-    load: wgpu::LoadOp<wgpu::Color>,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            resolve_target: None,
-            depth_slice: None,
-            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-        })],
-        depth_stencil_attachment: None,
-        occlusion_query_set: None,
-        timestamp_writes: None,
-        multiview_mask: None,
-    })
-}
-
-/// 毎フレーム書き換える buffer。
-pub(crate) fn create_buffer(device: &wgpu::Device, label: &str, size: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: size as u64,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }

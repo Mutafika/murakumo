@@ -9,7 +9,7 @@ git (GitHub) は配布用。hanabifx などが git 依存で読むので、出�
 |---|---|
 | `materials` | 27 種の見た目とパラメータ (`shaders/pbr_material.wgsl`・`src/params.rs`) |
 | `murakumo` | crate の入口と `MaterialPass` (`src/lib.rs`・`src/pass.rs`) |
-| `spark` | 火花・火の粉・光のにじみ・シャボン玉の描画パス (`spark`・`ember`・`glow`・`soap`) |
+| `spark` | 火花・火の粉・光のにじみ・シャボン玉・稲妻・爆発・水の描画パスと共通部品 (`spark`・`ember`・`glow`・`soap`・`bolt`・`blast`・`liquid`・`gpu`) |
 | `gallery` | 試作用ギャラリー |
 | `standalone` | `MaterialPass` 以前の単体マテリアル (未使用) |
 | `workspace` | workspace の Cargo・lock・README・配布設定 |

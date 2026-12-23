@@ -80,11 +80,17 @@ fn fs_composite(in: Screen) -> @location(0) vec4<f32> {
     // 広いにじみが 8bit の段々 (輪) にならないよう、 半階調だけ散らす。
     let n = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
     var shown = to_srgb(c);
+    // 煙の薄い縁は、 色はそのままで透ける。 (光だけの所は solid = 0 で何も変わらない)
+    let solid = textureSampleLevel(src, samp, in.uv, 0.0).a;
+    if solid > 0.0 {
+        let through = to_srgb(min(c / solid, vec3<f32>(1.0))) * solid;
+        shown = mix(shown, through, solid / (solid + 4.0 * max3(c)));
+    }
     shown = max(shown + (n - 0.5) / 255.0, vec3<f32>(0.0)) * step(0.5 / 255.0, max3(shown));
     shown = min(shown, vec3<f32>(1.0));
 
     // 透明ウィンドウの合成は画面の値 (sRGB) のまま行われるので、 隠す量もそれで決める。
-    let alpha = max3(shown) * params.v.z;
+    let alpha = max(max3(shown) * params.v.z, solid);
     let stored = select(shown, from_srgb(shown), params.v.w > 0.5);
     return vec4<f32>(stored, alpha);
 }

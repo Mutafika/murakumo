@@ -11,6 +11,10 @@
 //! mat_pass.render(&device, &queue, &mut render_pass, &draws);
 //! ```
 
+pub mod blast;
+pub mod bolt;
+mod gpu;
+pub mod liquid;
 pub mod materials;
 pub mod effect;
 pub mod ember;
@@ -26,7 +30,10 @@ pub use pass::{
     MATERIAL_COUNT, MATERIAL_NAMES, is_transparent,
 };
 pub use params::{ParamSpec, PARAMS_PER_MATERIAL, material_params, default_values};
+pub use blast::{Blast, BlastPass};
+pub use bolt::{BoltPass, BoltSegment};
 pub use ember::{EmberPass, Emitter};
 pub use glow::GlowPass;
+pub use liquid::{Drop, LiquidPass, Ripple};
 pub use soap::{SoapBubble, SoapPass};
 pub use spark::{Spark, SparkPass};

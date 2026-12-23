@@ -175,7 +175,8 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
 
     var light = vec3<f32>(0.0);
     if d2 < 1.0 {
-        light = in.color * mix(1.0, RIM_LIGHT, core) * exp(-GAUSS * d2);
+        // 切れ目の明るさを引いておかないと、 大きな光の縁が円盤に見える。
+        light = in.color * mix(1.0, RIM_LIGHT, core) * (exp(-GAUSS * d2) - exp(-GAUSS));
         let hot = mix(in.color, vec3<f32>(max3(in.color)), CORE_WHITE);
         light += hot * core * exp(-CORE_TIGHT * d2);
     }

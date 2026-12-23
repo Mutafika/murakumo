@@ -12,9 +12,13 @@
 //! soap.composite(&mut render_pass);
 //! ```
 
-use crate::glow::{begin_pass, create_buffer};
+use crate::gpu::{begin_pass, create_buffer, create_target};
 
-const SHADER_SRC: &str = concat!(include_str!("../shaders/srgb.wgsl"), include_str!("../shaders/soap.wgsl"));
+const SHADER_SRC: &str = concat!(
+    include_str!("../shaders/srgb.wgsl"),
+    include_str!("../shaders/scenery.wgsl"),
+    include_str!("../shaders/soap.wgsl")
+);
 /// 玉どうしを重ねる面の形式。 画面の値をそのまま持つので sRGB 形式にしない。
 const SHEET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_BUBBLES: usize = 64;
@@ -257,7 +261,7 @@ impl SoapPass {
             self.sheet = Some(self.create_sheet(device, size));
         }
         let sheet = &self.sheet.as_ref().expect("直前に作った").view;
-        let mut pass = begin_pass(encoder, "murakumo_soap", sheet, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        let mut pass = begin_pass(encoder, "murakumo_soap", &[sheet], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
         if self.draw_ids.is_empty() {
             return;
         }
@@ -282,18 +286,7 @@ impl SoapPass {
     }
 
     fn create_sheet(&self, device: &wgpu::Device, size: (u32, u32)) -> Sheet {
-        let view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("murakumo_soap_sheet"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SHEET_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let view = create_target(device, "murakumo_soap_sheet", size, SHEET_FORMAT);
         let read = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("murakumo_soap_sheet_bg"),
             layout: &self.sheet_layout,

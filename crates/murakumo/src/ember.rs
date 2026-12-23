@@ -14,7 +14,8 @@
 //! glow.composite(&queue, &mut main_pass);
 //! ```
 
-use crate::glow::{create_buffer, LIGHT_FORMAT};
+use crate::glow::LIGHT_FORMAT;
+use crate::gpu::create_buffer;
 
 const SHADER_SRC: &str = include_str!("../shaders/ember.wgsl");
 const INITIAL_EMITTERS: usize = 256;

@@ -3,7 +3,10 @@
 //! シェーダは実行時まで検証されないので、 これが無いと wgpu / seimei を上げた時の
 //! 食い違いが「起動したら真っ黒」として出てくる。 GPU の無い環境では何もせず通す。
 
-use murakumo::{EmberPass, Emitter, GlowPass, LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, SoapBubble, SoapPass, Spark, SparkPass};
+use murakumo::{
+    Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, GlowPass, LayerInstance, LiquidPass, MaterialDraw,
+    MaterialPass, Ripple, SoapBubble, SoapPass, Spark, SparkPass, MATERIAL_COUNT, MATERIAL_NAMES,
+};
 use std::sync::{Arc, LazyLock, Mutex};
 
 const N: u32 = 128;
@@ -792,4 +795,144 @@ fn シャボン玉は割れると飛沫になって消える() {
     assert!(film(&burst) * 5 < film(&whole), "膜は残らない {}", film(&burst));
     assert!(ring(&burst, 1.3..2.8).iter().any(|p| p[3] > 8), "飛沫が外へ飛ぶ");
     assert_eq!(at(SoapBubble::GONE_S).iter().filter(|p| p[3] > 0).count(), 0, "最後は何も残らない");
+}
+
+/// 稲妻と爆発の光を貯めて、 にじみ無しで現像する。
+fn storm(gpu: &Gpu, blasts: &[Blast], bolts: &[BoltSegment], emitters: &[Emitter]) -> Vec<[u8; 4]> {
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (mut blast, mut bolt, mut ember) = (BlastPass::new(device), BoltPass::new(device), EmberPass::new(device));
+    let mut glow = GlowPass::new(device, COLOR, Some(DEPTH));
+    glow.set_bloom(0.0);
+    let view_proj = camera().0;
+    let (matrix, scale) = (view_proj.to_cols_array_2d(), view_proj.y_axis.y);
+    blast.update_camera(queue, matrix, scale, (N, N));
+    bolt.update_camera(queue, matrix, scale, (N, N));
+    ember.update_camera(queue, matrix, scale, (N, N));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        blast.draw(device, queue, &mut encoder, (N, N), blasts);
+        let mut pass = glow.begin(device, &mut encoder, (N, N));
+        blast.composite(&mut pass);
+        bolt.render(device, queue, &mut pass, bolts);
+        ember.render(device, queue, &mut pass, emitters);
+    }
+    glow.blur(&mut encoder);
+    queue.submit([encoder.finish()]);
+    gpu.draw(|pass| glow.composite(queue, pass))
+}
+
+fn segment(from: [f32; 2], to: [f32; 2], light: f32) -> BoltSegment {
+    BoltSegment {
+        from: [from[0], from[1], 0.0],
+        from_width: 0.06,
+        to: [to[0], to[1], 0.0],
+        to_width: 0.06,
+        color: [0.2, 0.4, 1.0],
+        from_light: light,
+        to_light: light,
+    }
+}
+
+#[test]
+fn 稲妻は芯が白く周りの空気が色づく() {
+    let Some(gpu) = gpu() else { return };
+    let img = storm(&gpu, &[], &[segment([0.0, -1.8], [0.0, 1.8], 20.0)], &[]);
+    let (core, air, far) = (at(&img, 0.0, 0.0), at(&img, 0.25, 0.0), at(&img, 1.5, 0.0));
+    assert!(core[..3].iter().all(|&c| c > 220), "芯 {core:?}");
+    assert!(air[2] > 40 && air[2] as u32 > air[0] as u32 * 3 / 2, "周り {air:?}");
+    assert_eq!(far[3], 0, "離れた所には何も描かない {far:?}");
+}
+
+#[test]
+fn 稲妻の折れ目は明るい玉にならない() {
+    let Some(gpu) = gpu() else { return };
+    let straight = storm(&gpu, &[], &[segment([-1.5, 0.0], [1.5, 0.0], 0.8)], &[]);
+    let halves = [segment([-1.5, 0.0], [0.0, 0.0], 0.8), segment([0.0, 0.0], [1.5, 0.0], 0.8)];
+    let joined = storm(&gpu, &[], &halves, &[]);
+    let (a, b) = (at(&straight, 0.0, 0.0), at(&joined, 0.0, 0.0));
+    assert!(a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3), "{a:?} / {b:?}");
+}
+
+fn fireball() -> Blast {
+    Blast { radius: 1.3, heat: 1.0, density: 1.0, seed: 4.0, ..Default::default() }
+}
+
+#[test]
+fn 火の玉は熱いと光り_冷めると暗い煙になる() {
+    let Some(gpu) = gpu() else { return };
+    let ball = |heat, worn, density| ring(&storm(&gpu, &[Blast { heat, worn, density, ..fireball() }], &[], &[]), 0.0..0.5);
+    let (hot, smoke) = (ball(1.0, 0.0, 1.0), ball(0.0, 0.2, 1.0));
+    let bright = |px: &[[u8; 4]]| mean(px, |p| p[0] as f32);
+    assert!(bright(&hot) > 180.0 && bright(&smoke) < 130.0, "明るさ {} → {}", bright(&hot), bright(&smoke));
+    // 一番熱い所は白く飛ぶので、 色は少し冷めた所で見る。
+    let warmth = mean(&ball(0.6, 0.0, 1.0), |p| p[0] as f32 - p[2] as f32);
+    assert!(warmth > 40.0, "炎は赤い {warmth}");
+    assert!(mean(&smoke, |p| (p[0] as f32 - p[2] as f32).abs()) < 20.0, "煙は灰色");
+    // 煙は光らなくても、 下を隠す。
+    assert!(mean(&smoke, |p| p[3] as f32) > 180.0);
+    let gone = storm(&gpu, &[Blast { heat: 0.0, worn: 1.0, density: 0.0, ..fireball() }], &[], &[]);
+    assert_eq!(gone.iter().filter(|p| p[3] > 0).count(), 0, "最後は何も残らない");
+}
+
+#[test]
+fn 煙が無い所では花火の絵は変わらない() {
+    let Some(gpu) = gpu() else { return };
+    let star = Emitter { origin: [-1.5, 1.5, 0.0], ..still([0.6, 0.2, 0.1]) };
+    let alone = storm(&gpu, &[], &[], &[star]);
+    let beside = storm(&gpu, &[Blast { center: [1.0, -1.0, 0.0], radius: 0.5, ..fireball() }], &[], &[star]);
+    assert_eq!(at(&alone, -1.5, 1.5), at(&beside, -1.5, 1.5));
+    assert!(at(&alone, -1.5, 1.5)[0] > 60);
+}
+
+fn liquid(gpu: &Gpu, format: wgpu::TextureFormat, drops: &[Drop], ripples: &[Ripple]) -> Vec<[u8; 4]> {
+    let mut pass = LiquidPass::new(&gpu.device, format, Some(DEPTH));
+    let view_proj = camera().0;
+    pass.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pass.draw(&gpu.device, &gpu.queue, &mut encoder, (N, N), drops, ripples);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw_to(format, |rp| pass.composite(rp))
+}
+
+fn water(x: f32, radius: f32) -> Drop {
+    Drop { center: [x, 0.0, 0.0], radius, tint: [0.4, 0.8, 1.0], opacity: 1.0, ..Default::default() }
+}
+
+#[test]
+fn 水の粒は真ん中が透けて縁が濃い() {
+    let Some(gpu) = gpu() else { return };
+    let img = liquid(&gpu, COLOR, &[water(0.0, 1.0)], &[]);
+    let alpha = |range| mean(&ring(&img, range), |p| p[3] as f32);
+    assert!(alpha(0.8..0.92) > alpha(0.0..0.3) * 1.5, "真ん中 {} / 縁 {}", alpha(0.0..0.3), alpha(0.8..0.92));
+    assert_eq!(alpha(1.2..2.0), 0.0, "粒の外には何も描かない");
+}
+
+#[test]
+fn 近い水の粒はつながり_離れると別々になる() {
+    let Some(gpu) = gpu() else { return };
+    let between = |gap: f32| at(&liquid(&gpu, COLOR, &[water(-gap, 0.4), water(gap, 0.4)], &[]), 0.0, 0.0)[3];
+    assert!(between(0.42) > 20, "少し離れていてもつながる {}", between(0.42));
+    assert_eq!(between(0.9), 0, "離れると切れる");
+    // 伸びた粒は、 その向きにだけ長い。
+    let long = liquid(&gpu, COLOR, &[Drop { smear: [2.0, 0.0, 0.0], ..water(0.0, 0.2) }], &[]);
+    assert!(at(&long, 0.9, 0.0)[3] > 0 && at(&long, 0.0, 0.9)[3] == 0);
+}
+
+#[test]
+fn 波紋は輪の所だけに出る() {
+    let Some(gpu) = gpu() else { return };
+    let ripple = Ripple { radius: 1.2, wavelength: 0.3, strength: 1.0, squash: 1.0, ..Default::default() };
+    let img = liquid(&gpu, COLOR, &[], &[ripple]);
+    let alpha = |range| mean(&ring(&img, range), |p| p[3] as f32);
+    assert!(alpha(1.05..1.35) > 15.0, "{}", alpha(1.05..1.35));
+    assert_eq!(alpha(0.0..0.7), 0.0);
+}
+
+#[test]
+fn 水は描画先が_srgb_形式でも同じ色に見える() {
+    let Some(gpu) = gpu() else { return };
+    let drops = [water(-0.5, 0.6), water(0.6, 0.5)];
+    let (plain, srgb) = (liquid(&gpu, COLOR, &drops, &[]), liquid(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, &drops, &[]));
+    let worst = plain.iter().zip(&srgb).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y))).max();
+    assert!(worst.unwrap() <= 3, "{worst:?}");
 }
