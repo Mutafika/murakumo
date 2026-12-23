@@ -27,12 +27,16 @@ murakumo = { git = "https://github.com/Mutafika/murakumo", branch = "main" }
 murakumo = { git = "https://github.com/Mutafika/murakumo", rev = "<commit-hash>" }
 ```
 
-## 2 つの描画パス
+## 描画パス
 
 - `MaterialPass` — 27 種のプロシージャルマテリアル。 球 1 個ごとに ray-march するので
   同時に数十個まで。
 - `SparkPass` — 火花 (光の帯)。 何千粒でも 1 回の描画命令で加算合成する。
-  花火や火の粉のように数で見せる物はこちら。
+  既にある画面へ直に描き足す、 手軽な方。
+- `EmberPass` + `GlowPass` — 燃える粒と、 それがこぼす火の粉。 粒の位置は GPU が式から
+  求めるので 10 万粒を超えても状態を持たない。 光を 16bit 浮動小数の面に上限なしで足し込み、
+  にじませてから画面の明るさへ現像するので、 重なった光が写真のように白く飛ぶ。
+  花火や溶接のような「光っている物」はこちら。
 
 ## Local Development
 

@@ -3,7 +3,7 @@
 //! シェーダは実行時まで検証されないので、 これが無いと wgpu / seimei を上げた時の
 //! 食い違いが「起動したら真っ黒」として出てくる。 GPU の無い環境では何もせず通す。
 
-use murakumo::{LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, Spark, SparkPass};
+use murakumo::{EmberPass, Emitter, GlowPass, LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, Spark, SparkPass};
 use std::sync::{Arc, LazyLock, Mutex};
 
 const N: u32 = 128;
@@ -526,4 +526,79 @@ fn 初期容量を超えても全部描く() {
         let [x, y, _] = pos(i);
         assert!(at(&img, x, y)[0] > 40, "{i} 番目 {:?}", at(&img, x, y));
     }
+}
+
+/// 花火の光: 貯めて、 にじませて、 `background` の上に現像した絵。
+fn fireworks(gpu: &Gpu, format: wgpu::TextureFormat, bloom: f32, emitters: &[Emitter]) -> Vec<[u8; 4]> {
+    let mut glow = GlowPass::new(&gpu.device, format, Some(DEPTH));
+    glow.set_bloom(bloom);
+    let mut embers = EmberPass::new(&gpu.device);
+    let (view_proj, _) = camera();
+    // view は回転を含まないので、 射影の [1][1] は view_proj からそのまま取れる。
+    embers.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = glow.begin(&gpu.device, &mut encoder, (N, N));
+        embers.render(&gpu.device, &gpu.queue, &mut pass, emitters);
+    }
+    glow.blur(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw_to(format, |pass| glow.composite(&gpu.queue, pass))
+}
+
+/// 動かずに光るだけの粒。
+fn still(color: [f32; 3]) -> Emitter {
+    Emitter { age: 0.1, burn_s: 1.0, head_color: color, head_width: 0.15, ..Default::default() }
+}
+
+#[test]
+fn 重なった光は足されて白へ寄る() {
+    let Some(gpu) = gpu() else { return };
+    let red = still([1.0, 0.1, 0.05]);
+    let one = fireworks(&gpu, COLOR, 0.0, &[red]);
+    let many = fireworks(&gpu, COLOR, 0.0, &[red; 30]);
+    let (a, b) = (at(&one, 0.0, 0.0), at(&many, 0.0, 0.0));
+    assert!(a[0] > 120 && a[1] < a[0] / 2, "1 つなら赤い {a:?}");
+    assert!(b[0] > 250 && b[1] > 200 && b[2] > 200, "重なれば白く飛ぶ {b:?}");
+}
+
+#[test]
+fn 強い光は周りににじむ() {
+    let Some(gpu) = gpu() else { return };
+    let sun = still([60.0, 40.0, 20.0]);
+    let away = |img: &[[u8; 4]]| at(img, 0.5, 0.0)[0];
+    let (sharp, soft) = (fireworks(&gpu, COLOR, 0.0, &[sun]), fireworks(&gpu, COLOR, 0.3, &[sun]));
+    assert_eq!(away(&sharp), 0, "にじませなければ外は光らない");
+    assert!(away(&soft) > 20, "にじむ {}", away(&soft));
+}
+
+#[test]
+fn 明るい背景を暗く汚さない() {
+    // 透明ウィンドウの合成 (画面の値のまま premultiplied) を再現して、 どの画素も
+    // 背景の一番暗い成分を下回らないことを見る。 にじみの裾が特に危ない。
+    let Some(gpu) = gpu() else { return };
+    for format in [COLOR, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        let img = fireworks(&gpu, format, 0.3, &[still([20.0, 19.0, 18.0])]);
+        assert!(lit(&img) > 200, "描けている");
+        for p in &img {
+            let shown = 240.0 * (1.0 - p[3] as f32 / 255.0) + p[0] as f32;
+            assert!(shown >= 238.0, "{format:?}: {p:?} が背景 240 を {shown} に暗くした");
+        }
+    }
+}
+
+#[test]
+fn 火の粉は通った道に残り_時間が経つと消える() {
+    let Some(gpu) = gpu() else { return };
+    let flying = |age| Emitter {
+        origin: [-1.5, 0.0, 0.0], velocity: [3.0, 0.0, 0.0], drag: 0.0, age,
+        burn_s: 1.0, shed_s: 1.0, ember_color: [6.0, 3.0, 1.0], ember_width: 0.05,
+        rate: 400.0, life: 0.8, seed: 5, ..Default::default()
+    };
+    let n = |age| lit(&fireworks(&gpu, COLOR, 0.0, &[flying(age)]));
+    let (mid, late, gone) = (n(0.9), n(1.5), n(1.81));
+    assert!(mid > 100, "尾が見える {mid}");
+    assert!(late < mid, "だんだん消える {late} < {mid}");
+    assert_eq!(gone, 0);
+    assert_eq!(fireworks(&gpu, COLOR, 0.0, &[flying(0.9)]), fireworks(&gpu, COLOR, 0.0, &[flying(0.9)]), "同じ時刻なら同じ絵");
 }
