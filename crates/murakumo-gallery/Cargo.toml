@@ -10,7 +10,7 @@ sabitori = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
 sabitori-style = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
 sabitori-widgets = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
 sabitori-input = { git = "https://github.com/Mutafika/sabitori", tag = "v0.67.0" }
-seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.6.1", default-features = false }
+seimei = { git = "https://github.com/Mutafika/seimei", tag = "v0.7.0", default-features = false }
 wgpu = { version = "30", features = ["webgl"] }
 glam = "0.29"
 bytemuck = { version = "1", features = ["derive"] }
