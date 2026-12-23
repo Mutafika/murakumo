@@ -15,6 +15,7 @@ pub mod materials;
 pub mod effect;
 pub mod pass;
 pub mod params;
+pub mod spark;
 
 pub use materials::Material;
 pub use pass::{
@@ -22,3 +23,4 @@ pub use pass::{
     MATERIAL_COUNT, MATERIAL_NAMES, is_transparent,
 };
 pub use params::{ParamSpec, PARAMS_PER_MATERIAL, material_params, default_values};
+pub use spark::{Spark, SparkPass};

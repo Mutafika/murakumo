@@ -27,6 +27,13 @@ murakumo = { git = "https://github.com/Mutafika/murakumo", branch = "main" }
 murakumo = { git = "https://github.com/Mutafika/murakumo", rev = "<commit-hash>" }
 ```
 
+## 2 つの描画パス
+
+- `MaterialPass` — 27 種のプロシージャルマテリアル。 球 1 個ごとに ray-march するので
+  同時に数十個まで。
+- `SparkPass` — 火花 (光の帯)。 何千粒でも 1 回の描画命令で加算合成する。
+  花火や火の粉のように数で見せる物はこちら。
+
 ## Local Development
 
 `murakumo-gallery` は seimei / sabitori にも依存しているデモ用バイナリで、

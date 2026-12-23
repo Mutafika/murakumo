@@ -364,8 +364,8 @@ impl MaterialPass {
         // ── Pipeline Layout ──
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("murakumo_pipeline_layout"),
-            bind_group_layouts: &[&camera_bgl, &light_bgl, &texture_bgl, &shadow_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&camera_bgl), Some(&light_bgl), Some(&texture_bgl), Some(&shadow_bgl)],
+            immediate_size: 0,
         });
 
         // ── Instance Buffers ──
@@ -389,7 +389,7 @@ impl MaterialPass {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[GpuVertex::layout(), InstanceData::layout(), LayerInstance::layout()],
+                buffers: &[Some(GpuVertex::layout()), Some(InstanceData::layout()), Some(LayerInstance::layout())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -410,13 +410,13 @@ impl MaterialPass {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -427,7 +427,7 @@ impl MaterialPass {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[GpuVertex::layout(), InstanceData::layout(), LayerInstance::layout()],
+                buffers: &[Some(GpuVertex::layout()), Some(InstanceData::layout()), Some(LayerInstance::layout())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -448,13 +448,13 @@ impl MaterialPass {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -567,12 +567,12 @@ impl MaterialPass {
     ///
     /// `draws` の各要素が1つの描画コマンド。
     /// opaque → transparent の順で自動ソートして描画。
-    pub fn render<'a>(
-        &'a mut self,
+    pub fn render(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        pass: &mut wgpu::RenderPass<'a>,
-        draws: &[MaterialDraw<'a>],
+        pass: &mut wgpu::RenderPass<'_>,
+        draws: &[MaterialDraw<'_>],
     ) {
         if draws.is_empty() {
             return;
@@ -611,10 +611,10 @@ impl MaterialPass {
             }
             let offset = idx as u64 * inst_stride;
             let layer_offset = idx as u64 * layer_stride;
-            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, draw.mesh.vertex_slice());
             pass.set_vertex_buffer(1, self.instance_buffer.slice(offset..));
             pass.set_vertex_buffer(2, self.layer_instance_buffer.slice(layer_offset..));
-            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(draw.mesh.index_slice(), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
 
@@ -626,10 +626,10 @@ impl MaterialPass {
             }
             let offset = idx as u64 * inst_stride;
             let layer_offset = idx as u64 * layer_stride;
-            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, draw.mesh.vertex_slice());
             pass.set_vertex_buffer(1, self.instance_buffer.slice(offset..));
             pass.set_vertex_buffer(2, self.layer_instance_buffer.slice(layer_offset..));
-            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(draw.mesh.index_slice(), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
         }
     }
