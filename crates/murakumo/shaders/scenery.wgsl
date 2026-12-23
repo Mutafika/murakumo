@@ -1,4 +1,4 @@
-// 映り込む周りの景色。 soap.wgsl と liquid.wgsl の前に付ける。
+// 映り込む周りの景色。 soap.wgsl・liquid.wgsl・pbr_material.wgsl の前に付ける。
 
 /// 周りの景色。 デスクトップの上なので何も無い代わりに、 明るい空と窓を置く。
 fn surroundings(d: vec3<f32>) -> vec3<f32> {

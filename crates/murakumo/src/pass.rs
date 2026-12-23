@@ -26,11 +26,11 @@ pub const MATERIAL_NAMES: [&str; MATERIAL_COUNT] = [
 
 /// 透明マテリアルか判定（depth write 無効で描画）
 pub fn is_transparent(material_index: usize) -> bool {
-    // Bubble, Glass, Fire, Smoke, Lightning, Cloud, Explosion, Tornado,
-    // Slash, Blood, Summon, Aura
+    // Bubble, Glass, Portal, Grid, Fire, Smoke, Aurora, Hologram, Neon, Shield,
+    // Lightning, Cloud, Explosion, Tornado, Slash, Blood, Summon, Aura
     matches!(
         material_index,
-        0 | 1 | 5 | 6 | 14 | 17 | 18 | 19 | 23 | 24 | 25 | 26
+        0..=3 | 5..=8 | 11 | 12 | 14 | 17..=19 | 23..=26
     )
 }
 
@@ -204,7 +204,7 @@ impl MaterialPass {
         let surface_format = renderer.surface_format();
         let initial_capacity = MATERIAL_COUNT;
 
-        let shader_src = include_str!("../shaders/pbr_material.wgsl");
+        let shader_src = concat!(include_str!("../shaders/scenery.wgsl"), include_str!("../shaders/pbr_material.wgsl"));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("murakumo_pbr_material_shader"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),

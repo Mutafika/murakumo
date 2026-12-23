@@ -140,6 +140,7 @@ fn materials_for(format: wgpu::TextureFormat) -> Option<Materials> {
     let gpu = gpu()?;
     let mut renderer = seimei::Renderer::new(gpu.device.clone(), gpu.queue.clone(), format, N, N).expect("renderer");
     renderer.add_mesh("sphere", &seimei::procedural::icosphere(1.0, 3), None);
+    renderer.add_mesh("card", &seimei::procedural::plane(CARD, CARD, 1, 1), None);
     let pass = MaterialPass::new(&renderer);
     let mut materials = Materials { gpu, format, renderer, pass };
     materials.reset();
@@ -166,6 +167,16 @@ fn camera_uniform(view_proj: glam::Mat4, eye: glam::Vec3) -> seimei::CameraUnifo
         position: [eye.x, eye.y, eye.z, 1.0],
         ..bytemuck::Zeroable::zeroed()
     }
+}
+
+/// 板の一辺。
+const CARD: f32 = 3.0;
+
+/// [`ball`] の、 こちらを向いて立つ板の版。 mesh は `"card"`。
+fn card(k: usize, age: f32) -> seimei::InstanceData {
+    let mut instance = ball(k, age, [1.0; 4]);
+    instance.model = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
+    instance
 }
 
 /// `material_index` = `k`、 時刻 `age` 秒、 フォグなしの球。
@@ -196,8 +207,12 @@ impl Materials {
 
     /// 1 個ずつ別のパラメータと種で描く。
     fn draw_seeded(&mut self, balls: &[(seimei::InstanceData, Option<Params>, f32)]) -> Vec<[u8; 4]> {
+        self.draw_mesh("sphere", balls)
+    }
+
+    fn draw_mesh(&mut self, mesh: &str, balls: &[(seimei::InstanceData, Option<Params>, f32)]) -> Vec<[u8; 4]> {
         let Materials { gpu, format, renderer, pass } = self;
-        let mesh = renderer.get_mesh("sphere").expect("mesh");
+        let mesh = renderer.get_mesh(mesh).expect("mesh");
         let draws: Vec<_> = balls
             .iter()
             .map(|&(instance, params, seed)| MaterialDraw {
@@ -449,6 +464,73 @@ fn hue_は赤緑青の順に回る() {
         let (green, blue) = (greener(1.0 / 3.0), greener(2.0 / 3.0));
         assert!(green > blue + 0.02, "{}: 緑 {green:.2} / 青 {blue:.2}", MATERIAL_NAMES[k]);
     }
+}
+
+#[test]
+fn 光る模様は板の四角い端を見せない() {
+    let Some(mut m) = materials() else { return };
+    // 板の外周の内側ひと回り (画素の座標)。
+    let px = |v: f32| ((v / 4.0 + 0.5) * N as f32) as u32;
+    let (near, far) = (px(-CARD / 2.0) + 1, px(CARD / 2.0) - 2);
+    let rim = |img: &[[u8; 4]]| {
+        let on = |a: u32, b: u32| img[(a * N + b) as usize].into_iter().max().unwrap_or(0);
+        (near..=far).flat_map(|i| [on(i, near), on(i, far), on(near, i), on(far, i)]).max().unwrap_or(0)
+    };
+    for name in ["Portal", "Grid", "Aurora", "Neon", "Slash", "Summon"] {
+        let k = material(name);
+        let params = (name == "Grid").then(|| with_slider(k, "Fade", 1.0));
+        let shots = AGES.map(|age| m.draw_mesh("card", &[(card(k, age), params, 0.0)]));
+        assert!(shots.iter().any(|img| lit(img) > 200), "{name}: 板に映っていない");
+        let worst = shots.iter().map(|img| rim(img)).max();
+        assert!(worst < Some(10), "{name}: 端に {worst:?} 残る");
+    }
+}
+
+#[test]
+fn ガラスは透けたまま光を映してきらめく() {
+    let Some(mut m) = materials() else { return };
+    let img = m.draw(&[ball(material("Glass"), 0.4, [1.0; 4])]);
+    let glint = img.iter().filter(|p| p[..3].iter().all(|&c| c > 200)).count();
+    assert!(glint > 10, "映り込みが {glint} 画素しか無い");
+    assert!(at(&img, 0.0, 0.0)[3] < 128, "真ん中が透けない {:?}", at(&img, 0.0, 0.0));
+}
+
+#[test]
+fn 紙は左下から赤く燃え広がる() {
+    let Some(mut m) = materials() else { return };
+    let k = material("Dissolve");
+    let mut burnt = |threshold| {
+        let mut params = with_slider(k, "Auto", 0.0);
+        params[0] = threshold; // Threshold
+        m.draw_mesh("card", &[(card(k, 0.4), Some(params), 0.0)])
+    };
+    let left = |img: &[[u8; 4]]| img.iter().filter(|p| p[3] > 128).count();
+    let [early, half, late] = [0.2, 0.5, 0.8].map(&mut burnt);
+    assert!(left(&early) > left(&half) && left(&half) > left(&late), "{} → {} → {}", left(&early), left(&half), left(&late));
+    assert!(at(&half, -1.3, -1.3)[3] == 0 && at(&half, 1.3, 1.3)[3] == 255, "左下から右上へ燃える");
+    let ember = half.iter().filter(|p| p[0] > 150 && p[1] < p[0] / 4 * 3 && p[2] < p[0] / 2).count();
+    assert!(ember > 50, "燃え際の赤い所が {ember} 画素しか無い");
+}
+
+#[test]
+fn 岩の模様は物と一緒に回る() {
+    let Some(mut m) = materials() else { return };
+    // 光の向きで変わらないよう、 環境光だけで見る。
+    let mut lights = seimei::LightUniform::default_lighting();
+    lights.ambient_and_count = [3.0, 3.0, 3.0, 0.0];
+    let Materials { gpu, pass, .. } = &mut *m;
+    pass.update_lights(&gpu.queue, &lights);
+    let still = ball(material("Rock"), 0.4, [1.0; 4]);
+    let mut turned = still;
+    turned.model = glam::Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
+    let (still, turned) = (m.draw(&[still]), m.draw(&[turned]));
+    // 絵のほうを 90° 回して重ねた時と、 回さずに重ねた時の差。
+    let n = N as usize;
+    let gap = |from: &dyn Fn(usize, usize) -> usize| -> u32 {
+        (0..n * n).map(|i| u32::from(turned[i][0].abs_diff(still[from(i / n, i % n)][0]))).sum()
+    };
+    let (along, against) = (gap(&|row, col| col * n + n - 1 - row), gap(&|row, col| row * n + col));
+    assert!(along * 2 < against, "一緒に回した差 {along} / 回さない差 {against}");
 }
 
 #[test]

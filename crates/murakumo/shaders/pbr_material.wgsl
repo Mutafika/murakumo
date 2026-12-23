@@ -65,6 +65,18 @@ const SEED_SPREAD: f32 = 97.0;
 var<private> mesh_normal: vec3<f32>;
 var<private> is_landscape: bool = false;
 
+// Where solid patterns (rock, ice) are sampled: the point on the mesh itself, so
+// they stay put when it spins and don't jump where its surface is rough. On a
+// unit sphere this is its normal.
+var<private> grain: vec3<f32>;
+var<private> grain_x: vec3<f32> = vec3<f32>(1.0, 0.0, 0.0);
+var<private> grain_y: vec3<f32> = vec3<f32>(0.0, 1.0, 0.0);
+
+/// A direction in `grain` space → world.
+fn grain_to_world(v: vec3<f32>) -> vec3<f32> {
+    return grain_x * v.x + grain_y * v.y + cross(grain_x, grain_y) * v.z;
+}
+
 // Screen position of the pixel being shaded.
 var<private> pixel: vec2<f32>;
 
@@ -218,6 +230,10 @@ struct VertexOutput {
     @location(8) @interpolate(flat) params_lo: vec4<f32>,
     @location(9) @interpolate(flat) params_hi: vec4<f32>,
     @location(10) @interpolate(flat) seed: f32,
+    @location(11) local_position: vec3<f32>,
+    // Where the mesh's own x and y axes point in the world.
+    @location(12) @interpolate(flat) axis_x: vec3<f32>,
+    @location(13) @interpolate(flat) axis_y: vec3<f32>,
 };
 
 // ════════════════════════════════════════════════════
@@ -246,6 +262,9 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     );
     out.world_normal = normalize(normal_matrix * vertex.normal);
 
+    out.local_position = vertex.position;
+    out.axis_x = normalize(model_matrix[0].xyz);
+    out.axis_y = normalize(model_matrix[1].xyz);
     out.uv = vertex.uv;
     out.color = instance.color * vertex.vertex_color;
     out.material = instance.material;
@@ -392,13 +411,9 @@ fn fbm_grad4(p: vec2<f32>) -> f32 { return simplex_fbm(p, 4); }
 //  Environment Reflection
 // ════════════════════════════════════════════════════
 
-fn env_reflect(dir: vec3<f32>, t: f32) -> vec3<f32> {
-    let up = dir.y * 0.5 + 0.5;
-    let sky = mix(vec3<f32>(0.02, 0.03, 0.08), vec3<f32>(0.08, 0.12, 0.25), up);
-    let star_uv = vec2<f32>(atan2(dir.x, dir.z) * 2.0, dir.y * 4.0);
-    let star = step(0.98, simplex2d(star_uv * 20.0)) * 0.3;
-    let ground = smoothstep(-0.1, -0.3, dir.y) * vec3<f32>(0.05, 0.04, 0.06);
-    return sky + vec3<f32>(star) + ground;
+fn env_reflect(dir: vec3<f32>) -> vec3<f32> {
+    // The window is bright enough to burn out to white; no need to go further.
+    return min(surroundings(dir), vec3<f32>(9.0));
 }
 
 // ════════════════════════════════════════════════════
@@ -417,6 +432,16 @@ struct MaterialResult {
     // the pixel it covers. Multiplying it by alpha again would darken it.
     is_premultiplied: bool,
 };
+
+/// Turn a flat glow into light added to what is behind it, hiding only `hides` of
+/// that. As a coat of paint its faint parts would dirty a bright backdrop.
+fn as_light(flat_glow: MaterialResult, hides: f32) -> MaterialResult {
+    var r = flat_glow;
+    r.emission *= r.alpha;
+    r.alpha *= hides;
+    r.is_premultiplied = true;
+    return r;
+}
 
 fn target_encodes() -> bool { return camera.screen.y > 0.5; }
 
@@ -715,26 +740,26 @@ fn mat_glass(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     let pattern = sin(pattern_coord.x * 20.0 + t * 0.5) * sin(pattern_coord.y * 15.0 + t * 0.3) * 0.5 + 0.5;
     let caustic = pow(pattern, 3.0) * 0.4 * p_caustic;
 
-    let refl_dir = reflect(-view_dir, n);
-    let env_col = env_reflect(refl_dir, t);
+    // Uncapped: glass mirrors only a few percent, and the window should still flash
+    let env_col = surroundings(reflect(-view_dir, n));
     let tint_col = hue_color(p_hue);
     let base_color = mix(vec3<f32>(0.15, 0.2, 0.3), tint_col * 0.5, p_tint);
 
     let streak_coord = n.x * 0.5 + n.y * 0.5;
     let streak_pos = fract(t * 0.08) * 3.0 - 1.0;
-    let streak = exp(-pow(streak_coord - streak_pos, 2.0) * 400.0) * 0.3;
+    let streak = exp(-pow(streak_coord - streak_pos, 2.0) * 400.0) * 0.1;
 
-    let rim = pow(1.0 - n_dot_v, 6.0);
+    let rim = pow(1.0 - n_dot_v, 3.0);
 
+    // What it mirrors adds up at full strength however clear the glass is
     r.albedo = base_color;
-    r.emission = mix(base_color * (0.3 + caustic), env_col, fresnel)
-               + vec3<f32>(streak)
-               + tint_col * rim * 0.3;
+    r.emission = env_col * fresnel + base_color * (0.16 + caustic * 0.4) + tint_col * rim * 0.5 + vec3<f32>(streak);
     r.metallic = 0.1;
     r.roughness = 0.05;
-    r.alpha = (0.15 + fresnel * 0.4) * (p_alpha * 1.6);
+    r.alpha = (0.12 + fresnel * 0.4) * (p_alpha * 1.6);
     r.normal = n;
-    r.is_emissive_only = false;
+    r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -759,23 +784,24 @@ fn mat_portal(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     let ring3 = sin(dist * 20.0 * p_swirl - ts * 4.0 + angle * 1.0) * 0.5 + 0.5;
     let combined = ring1 * 0.4 + ring2 * 0.35 + ring3 * 0.25;
 
-    let edge = smoothstep(1.0, 0.6, dist);
+    let edge = smoothstep(0.95, 0.6, dist);
     let rim = smoothstep(0.5, 1.0, dist) * smoothstep(1.0, 0.85, dist) * 2.0;
-    let core = exp(-dist * 3.0) * p_core;
+    let core = exp(-dist * 9.0) * p_core;
 
     let col1 = hue_color(p_hue);
     let col2 = hue_color(fract(p_hue + 0.18));
     let col3 = hue_color(fract(p_hue + 0.42));
 
-    var color = mix(col1, col2, ring1) * combined;
+    // Dark between the arms: it is a hole, not a disc of light
+    var color = mix(col1, col2, ring1) * pow(combined, 2.4) * 1.5 * (0.25 + 0.75 * smoothstep(0.0, 0.7, dist));
     color += col3 * rim * 0.5;
     color += vec3<f32>(0.8, 0.9, 1.0) * core * 0.6;
 
     let noise_val = vnoise(uv * 5.0 + vec2<f32>(ts * 0.5, ts * 0.3));
-    color += col2 * noise_val * 0.2 * edge;
+    color += col2 * noise_val * 0.08 * edge;
     color *= p_bright;
 
-    let alpha = edge * (combined * 0.6 + rim * 0.3 + core * 0.4);
+    let alpha = edge * 0.94;
 
     r.albedo = vec3(0.0);
     r.emission = color;
@@ -784,7 +810,7 @@ fn mat_portal(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     r.alpha = clamp(alpha, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 1.0);
 }
 
 // ── 3: Grid ──
@@ -797,6 +823,7 @@ fn mat_grid(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
     let p_glow    = max(mp(3u, 2u), 0.0);
     let p_hue     = clamp(mp(3u, 3u), 0.0, 1.0);
     let p_pulse_s = max(mp(3u, 4u), 0.0);
+    let p_fade    = clamp(mp(3u, 5u), 0.0, 1.0);
 
     let p = uv * p_density;
     let grid_x = abs(fract(p.x) - 0.5);
@@ -824,18 +851,20 @@ fn mat_grid(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
     color += base_col * 0.4 * subgrid;
     color *= (0.8 + pulse * 0.2);
 
-    let edge = smoothstep(0.0, 0.05, uv.x) * smoothstep(1.0, 0.95, uv.x)
-             * smoothstep(0.0, 0.05, uv.y) * smoothstep(1.0, 0.95, uv.y);
+    // Fade 0 = a square with soft edges, 1 = fades out to all sides
+    let square = smoothstep(0.0, 0.05, uv.x) * smoothstep(1.0, 0.95, uv.x)
+               * smoothstep(0.0, 0.05, uv.y) * smoothstep(1.0, 0.95, uv.y);
+    let edge = mix(square, smoothstep(0.5, 0.12, pulse_dist), p_fade);
     let lum = max(color.x, max(color.y, color.z));
 
     r.albedo = vec3(0.0);
     r.emission = color;
     r.metallic = 0.3;
     r.roughness = 0.5;
-    r.alpha = clamp(lum * 2.0 + 0.15, 0.0, 1.0) * edge;
+    r.alpha = clamp(lum * 3.0, 0.0, 1.0) * edge;
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.5);
 }
 
 // ── 4: Water ──
@@ -1241,52 +1270,42 @@ fn mat_aurora(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     let p_bands     = max(mp(7u, 3u), 0.2);
     let tt = t * 0.5 * p_speed;
     let x = uv.x; let y = uv.y;
-    let vert_mask = smoothstep(0.0, 0.15, y) * smoothstep(1.0, 0.7, y);
 
-    var intensity = 0.0; var cmix = 0.0;
-    let b1c = 0.5 + aurora_band(x, tt, 3.0, 0.0, 1.0, 0.18);
-    let b1d = abs(y - b1c); let b1w = 0.18 + aurora_n1d(x * 3.0 + tt * 0.4) * 0.10;
-    let b1 = smoothstep(b1w, 0.0, b1d); intensity += b1 * 0.8; cmix += b1 * 0.3;
-    let b2c = 0.45 + aurora_band(x, tt, 4.5, 2.1, 0.7, 0.15);
-    let b2d = abs(y - b2c); let b2w = 0.14 + aurora_n1d(x * 4.0 + tt * 0.6 + 3.0) * 0.08;
-    let b2 = smoothstep(b2w, 0.0, b2d); intensity += b2 * 0.6; cmix += b2 * 0.7;
-    let b3c = 0.55 + aurora_band(x, tt, 6.0, 4.5, 1.3, 0.12);
-    let b3d = abs(y - b3c); let b3w = 0.08 + aurora_n1d(x * 5.0 + tt * 0.8 + 7.0) * 0.05;
-    let b3 = smoothstep(b3w, 0.0, b3d); intensity += b3 * 0.9; cmix += b3 * 0.5;
-    let b4c = 0.48 + aurora_band(x, tt, 2.0, 1.3, 0.5, 0.20);
-    let b4d = abs(y - b4c); let b4w = 0.25 + aurora_n1d(x * 2.0 + tt * 0.2 + 5.0) * 0.12;
-    let b4 = smoothstep(b4w, 0.0, b4d); intensity += b4 * 0.4; cmix += b4 * 0.9;
-    let b5c = 0.42 + aurora_band(x, tt, 2.5, 3.7, 0.8, 0.16);
-    let b5d = abs(y - b5c); let b5w = 0.20 + aurora_n1d(x * 2.5 + tt * 0.3 + 9.0) * 0.08;
-    let b5 = smoothstep(b5w, 0.0, b5d); intensity += b5 * 0.3; cmix += b5 * 0.6;
+    // Curtains hanging one behind another: sharp at the bottom, thinning out into
+    // long rays towards the top.
+    var intensity = 0.0;
+    var height = 0.0;
+    for (var i = 0; i < 3; i++) {
+        let k = f32(i);
+        let hem = 0.80 - 0.13 * k + aurora_band(x, tt, 3.0 + 1.4 * k, 2.1 * k, 1.0 - 0.2 * k, 0.09);
+        let h = hem - y;
+        let ray = 0.35 + 0.65 * pow(vnoise(vec2<f32>(x * (34.0 + 22.0 * k) * p_bands, tt * (0.7 + 0.3 * k) + 5.0 * k)), 1.4);
+        let slow = 0.45 + 0.55 * vnoise(vec2<f32>(x * 5.0 - tt * 0.8, tt * 0.5 + 9.0 * k));
+        let sheet = smoothstep(-0.02, 0.035, h) * exp(-max(h, 0.0) * (5.6 - k)) * ray * slow * (1.0 - 0.2 * k);
+        intensity += sheet;
+        height += sheet * h;
+    }
+    height /= max(intensity, 1e-3);
 
-    cmix = clamp(cmix / max(intensity, 0.001), 0.0, 1.0);
-    let shimmer = vnoise(vec2<f32>(x * 20.0 + tt * 2.0, y * 30.0 + tt * 0.5));
-    intensity *= 0.85 + shimmer * 0.15;
-    let ray = 0.7 + 0.3 * sin(x * 40.0 + tt * 0.3) * sin(x * 17.0 - tt * 0.7);
-    intensity *= ray;
+    // Green where it is low and dense, turning violet high up
+    let low = hue_sat(p_hue);
+    let high = hue_sat(fract(p_hue + 0.40));
+    let aurora_col = (mix(low, high, smoothstep(0.08, 0.42, height)) + vec3<f32>(0.12 * intensity)) * 1.5 * p_intensity;
 
-    let col1 = hue_color(p_hue);
-    let col2 = hue_color(fract(p_hue + 0.33));
-    let col3 = hue_color(fract(p_hue + 0.66));
-    let pos_shift = sin(x * 5.0 * p_bands + tt * 0.3) * 0.3 + 0.5;
-    let final_t = mix(cmix, pos_shift, 0.4);
-    var aurora_col = mix(col1, col2, final_t);
-    aurora_col = mix(aurora_col, col3, smoothstep(0.6, 1.0, intensity) * 0.25);
-    aurora_col += vec3<f32>(pow(max(intensity, 0.0), 0.5) * 0.35);
-    aurora_col *= 2.0 * p_intensity;
-
-    let glow = pow(max(intensity, 0.0), 0.6);
-    let h_fade = smoothstep(0.0, 0.05, x) * smoothstep(1.0, 0.95, x);
-    let alpha = clamp(glow * vert_mask * h_fade, 0.0, 1.0);
+    let glow = clamp(intensity, 0.0, 1.5);
+    let vert_mask = smoothstep(0.0, 0.18, y) * smoothstep(1.0, 0.94, y);
+    let h_fade = smoothstep(0.0, 0.18, x) * smoothstep(1.0, 0.82, x);
+    // Squared: light looks brighter than it is, so a plain fade still ends in a line
+    let seen = vert_mask * vert_mask * h_fade * h_fade;
 
     r.albedo = vec3(0.0);
-    r.emission = aurora_col * glow;
+    r.emission = aurora_col * glow * seen;
     r.metallic = 0.0;
     r.roughness = 0.4;
-    r.alpha = alpha;
+    r.alpha = 0.2 * clamp(glow, 0.0, 1.0) * seen;
     r.normal = n;
     r.is_emissive_only = true;
+    r.is_premultiplied = true;
     return r;
 }
 
@@ -1336,8 +1355,11 @@ fn mat_hologram(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32
         let corrupt = hash21(vec2<f32>(uuv.x * 10.0, glitch_block));
         color = mix(color, vec3<f32>(corrupt, 1.0 - corrupt, corrupt * 0.5), 0.3);
     }
+    // Thin light in the faces, bright along the edges
+    let rim = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    color = color * 0.55 + base * smoothstep(0.035, 0.0, rim) * 3.0 * p_brightness;
     color = clamp(color, vec3<f32>(0.0), vec3<f32>(5.0));
-    let alpha = 0.7 * (0.5 + 0.5 * scan_mask) * flicker;
+    let alpha = mix(0.30 * (0.35 + 0.65 * scan_mask), 1.0, smoothstep(0.05, 0.0, rim)) * flicker;
 
     r.albedo = vec3(0.0);
     r.emission = color;
@@ -1346,7 +1368,7 @@ fn mat_hologram(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32
     r.alpha = alpha;
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.5);
 }
 
 // ── 9: Crystal ──
@@ -1397,7 +1419,8 @@ fn mat_crystal(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialRe
     ) * smoothstep(0.15, 0.0, edge_dist) * 0.6 * p_disp;
 
     let refl_dir = reflect(-view_dir, perturbed_n);
-    let env = env_reflect(refl_dir, t);
+    // Dimmed: a facet burnt out to white looks like a hole over a white backdrop
+    let env = min(env_reflect(refl_dir), vec3<f32>(3.2));
 
     r.albedo = crystal_col * 0.5;
     r.emission = (internal + dispersion + env * fresnel * 0.5) * p_bright;
@@ -1434,7 +1457,7 @@ fn mat_metal(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResu
     let scratch = vnoise(vec2<f32>(scratch_coord.x * 2.0, scratch_coord.y * 40.0)) * 0.08 * p_scratch;
 
     let refl_dir = reflect(-view_dir, n);
-    let env = env_reflect(refl_dir, t) * 1.5;
+    let env = env_reflect(refl_dir);
 
     r.albedo = base_col + vec3<f32>(scratch);
     r.emission = env * base_col * 0.5;
@@ -1484,7 +1507,8 @@ fn mat_neon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
     color += vec3<f32>(glow_col.r * 1.1, glow_col.g * 0.9, glow_col.b * 1.2) * glow3 * 0.3 * total_pulse;
 
     let flicker = hash11(floor(t * 30.0)) * 0.05 + 0.975;
-    color *= flicker * p_bright;
+    // Gone before the corners, or the glow shows the square it is drawn on
+    color *= flicker * p_bright * smoothstep(1.0, 0.68, dist_c);
 
     let lum = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 
@@ -1495,7 +1519,7 @@ fn mat_neon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -
     r.alpha = clamp(lum, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.25);
 }
 
 // ── 12: Shield ──
@@ -1585,25 +1609,21 @@ fn mat_shield(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialRes
     let base_col = hue_color(p_hue);
     let energy = pulse_glow + fresnel * 1.5 + ripple + cell_flicker;
 
-    let shield_refl_dir = reflect(-view_dir, n);
-    let shield_env = env_reflect(shield_refl_dir, t);
-
     r.albedo = vec3(0.0);
-    r.emission = base_col * energy + shield_env * edge_glow * 0.2;
+    r.emission = base_col * energy;
     r.metallic = 0.3;
     r.roughness = 0.2;
     r.alpha = clamp((edge_glow * 0.4 + fresnel * 0.5 + ripple * 0.6 + cell_flicker) * 0.8, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.5);
 }
 
 // ── 13: Dissolve ──
 
-fn warped_fbm(p: vec2<f32>, t: f32) -> f32 {
-    let q = vec2<f32>(fbm5(p), fbm5(p + vec2<f32>(5.2, 1.3)));
-    let rr = vec2<f32>(fbm5(p + 4.0 * q + vec2<f32>(1.7 + t * 0.1, 9.2)), fbm5(p + 4.0 * q + vec2<f32>(8.3, 2.8 + t * 0.12)));
-    return fbm5(p + 4.0 * rr);
+/// Which part burns first (0..1): ragged, with a fine fringe.
+fn burn_order(p: vec2<f32>) -> f32 {
+    return vnoise(p) * 0.52 + vnoise(p * 2.3 + 3.1) * 0.27 + vnoise(p * 5.3 + 7.7) * 0.14 + vnoise(p * 12.1 + 1.9) * 0.07;
 }
 
 fn mat_dissolve(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) -> MaterialResult {
@@ -1618,45 +1638,30 @@ fn mat_dissolve(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32
     // Auto-animated threshold (legacy behavior) blended with manual threshold
     let auto_progress = (sin(t * 0.5) * 0.5 + 0.5) * 0.85 + 0.05;
     let progress = mix(p_thresh, auto_progress, p_auto);
-    let noise_uv = uv * 4.0;
-    let noise_val = warped_fbm(noise_uv, t);
-    let dir = normalize(vec2<f32>(1.0, 0.5));
-    let dir_bias = dot(uv - 0.5, dir) * 0.5 + 0.5;
-    let biased = noise_val * 0.6 + dir_bias * 0.4;
-    let threshold = progress;
-    let dist_to_edge = biased - threshold;
-
-    if dist_to_edge < 0.0 {
-        r.albedo = vec3(0.0);
-        r.emission = vec3(0.0);
-        r.metallic = 0.0;
-        r.roughness = 0.5;
-        r.alpha = 0.0;
+    // Starts at the lower left and eats its way across
+    let across = dot(uv - 0.5, vec2<f32>(0.75, -0.66)) * 0.72 + 0.5;
+    let left = burn_order(uv * 3.2) * 0.38 + across * 0.62 - progress;
+    if left < 0.0 {
         r.normal = n;
         r.is_emissive_only = true;
         return r;
     }
 
-    let edge_width = p_edge_w;
-    let edge_zone = smoothstep(0.0, edge_width, dist_to_edge);
-    let edge_intensity = 1.0 - edge_zone;
+    // From the edge inwards: a glowing line, charcoal, scorched brown, untouched
+    let flicker = 0.75 + 0.5 * vnoise(vec2<f32>(uv.x * 14.0 + t * 3.0, uv.y * 14.0 - t * 5.0));
+    let line = exp(-left / (p_edge_w * 0.13)) * flicker;
+    let coal = smoothstep(p_edge_w * 0.95, p_edge_w * 0.30, left);
+    let scorch = smoothstep(p_edge_w * 2.4, p_edge_w * 0.5, left);
+    let spark = smoothstep(0.80, 0.95, vnoise(uv * 60.0 + vec2<f32>(t * 1.5, -t * 2.0))) * coal;
 
-    let edge_col = hue_color(p_hue);
-    let hot_core = vec3<f32>(1.0, 1.0, 0.8);
-    let glow_color = mix(hot_core, edge_col, smoothstep(0.0, 0.6, edge_intensity * edge_width * 20.0));
-    let glow_brightness = edge_intensity * (p_edge_glow + sin(t * 10.0 + noise_val * 20.0) * 0.3);
-
-    let base_color = vec3<f32>(0.8, 0.85, 0.9);
-    let surface_detail = vnoise(uv * 20.0 + t * 0.5) * 0.1;
-    let surface = base_color + surface_detail;
-
-    let ember_noise = vnoise(uv * 40.0 + vec2<f32>(t * 2.0, t * 1.5));
-    let ember = smoothstep(0.85, 0.95, ember_noise) * edge_intensity * 1.5;
-
-    r.albedo = surface * edge_zone;
-    r.emission = glow_color * glow_brightness * edge_intensity + edge_col * ember;
+    // Deep at the edge of the glow, brighter towards the line itself
+    let heat = clamp(line, 0.0, 1.0);
+    let fire = pow(hue_sat(p_hue), vec3<f32>(3.4 - 1.6 * heat));
+    let paper = vec3<f32>(0.95, 0.94, 0.91) + (vnoise(uv * 90.0) - 0.5) * 0.05;
+    r.albedo = mix(mix(paper, vec3<f32>(0.26, 0.13, 0.05), scorch * 0.9), vec3<f32>(0.012, 0.010, 0.009), coal);
+    r.emission = (mix(fire, vec3<f32>(1.0, 0.80, 0.45), smoothstep(0.75, 1.2, line)) * line * 1.1 + fire * spark * 0.35) * p_edge_glow;
     r.metallic = 0.0;
-    r.roughness = 0.5;
+    r.roughness = 0.8;
     r.alpha = 1.0;
     r.normal = n;
     r.is_emissive_only = false;
@@ -1898,9 +1903,10 @@ fn eval_rock_unbumped(n: vec3<f32>, scale: f32) -> RockSurface {
     return rs;
 }
 
+/// Rock at `grain`, on a surface facing `n`.
 fn eval_rock(n: vec3<f32>, scale: f32) -> RockSurface {
-    var rs = eval_rock_unbumped(n, scale);
-    rs.normal = normalize(n + rock_bump(n, scale));
+    var rs = eval_rock_unbumped(grain, scale);
+    rs.normal = normalize(n + grain_to_world(rock_bump(grain, scale)));
     return rs;
 }
 
@@ -1945,11 +1951,11 @@ fn mat_lava(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResul
 
     let tt = t * 0.12 * p_flow;
     let flow_warp = vec3<f32>(
-        simplex3d(n * 1.5 + vec3(tt, 0.0, 3.7)) * 0.25,
-        simplex3d(n * 1.5 + vec3(0.0, tt * 0.8, 7.1)) * 0.25,
-        simplex3d(n * 1.5 + vec3(5.2, tt * 0.6, 0.0)) * 0.25
+        simplex3d(grain * 1.5 + vec3(tt, 0.0, 3.7)) * 0.25,
+        simplex3d(grain * 1.5 + vec3(0.0, tt * 0.8, 7.1)) * 0.25,
+        simplex3d(grain * 1.5 + vec3(5.2, tt * 0.6, 0.0)) * 0.25
     );
-    let p = n * 2.5 * p_crack + flow_warp;
+    let p = grain * 2.5 * p_crack + flow_warp;
 
     let v1 = voronoi3d(p);
     let v2 = voronoi3d(p * 2.0 + vec3(5.0));
@@ -1958,7 +1964,7 @@ fn mat_lava(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResul
     let edge2 = v2.y - v2.x;
     let crack = smoothstep(0.14, 0.02, edge1) * 0.7 + smoothstep(0.12, 0.02, edge2) * 0.3;
 
-    let pulse = sin(n.x * 3.0 + n.y * 5.0 + t * 0.4) * 0.25 + 0.75;
+    let pulse = sin(grain.x * 3.0 + grain.y * 5.0 + t * 0.4) * 0.25 + 0.75;
     let heat = crack * pulse * p_heat;
 
     // Temperature color: deep crack = white hot → orange → dark red
@@ -2000,7 +2006,7 @@ fn mat_ice(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult
     let n_dot_v = max(dot(n, view_dir), 0.0);
     let fresnel = pow(1.0 - n_dot_v, 4.0) * 0.6 + 0.1;
 
-    let p = n * 5.0 * p_frost;
+    let p = grain * 5.0 * p_frost;
     let frost = simplex3d(p + vec3<f32>(t * 0.02)) * 0.5 + 0.5;
     let frost2 = simplex3d(p * 3.0 + vec3<f32>(3.7, 1.2, 8.4)) * 0.5 + 0.5;
     let frost_pattern = frost * 0.6 + frost2 * 0.4;
@@ -2012,8 +2018,10 @@ fn mat_ice(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32) -> MaterialResult
     let cool = mix(vec3<f32>(0.7, 0.85, 0.95), vec3<f32>(0.9, 0.95, 1.0), frost_pattern);
     let base = mix(cool, mix(cool, tint, 0.5), 0.4);
 
-    r.albedo = base;
-    r.emission = sss_color;
+    // Clear patches mirror and glow through; frosted ones are a dull white
+    let mirrored = env_reflect(reflect(-view_dir, n)) * fresnel * (1.0 - 0.75 * frost_pattern);
+    r.albedo = base * mix(0.75, 1.1, frost_pattern);
+    r.emission = sss_color + mirrored + mix(tint, vec3<f32>(1.0), 0.6) * 0.16;
     r.metallic = 0.1;
     r.roughness = mix(p_rough * 0.4, p_rough, frost_pattern);
     r.alpha = 1.0;
@@ -2384,8 +2392,11 @@ fn mat_slash(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) 
         let y_offset = (f32(i) - (strikes_f - 1.0) * 0.5) * 0.07;
         let dy_i = (y - y_offset) - (-p_curve * (1.0 - 4.0 * x * x) * 0.3);
 
-        let core = exp(-(dy_i * dy_i) / (p_thickness * p_thickness * 0.5));
-        let glow = exp(-(dy_i * dy_i) / (p_thickness * p_thickness * 4.0)) * 0.35;
+        // A blade's trail: widest in the middle, down to nothing at both tips
+        let reach = max(1.0 - 4.4 * x * x, 0.0);
+        let width = p_thickness * (0.08 + 0.92 * reach);
+        let core = exp(-(dy_i * dy_i) / (width * width * 0.5)) * smoothstep(0.0, 0.12, reach);
+        let glow = exp(-(dy_i * dy_i) / (width * width * 4.0)) * 0.35 * smoothstep(0.0, 0.35, reach);
         let arc_i = core + glow;
 
         // Normalized progression within this strike's window (0..1).
@@ -2439,7 +2450,7 @@ fn mat_slash(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>) 
     r.alpha = clamp(total * 1.4, 0.0, 1.0);
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.25);
 }
 
 // ── 24: Blood — jets that arc over and break into drops ──
@@ -2583,7 +2594,7 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     let p_hue        = clamp(mp(25u, 0u), 0.0, 1.0);
     let p_rings_f    = clamp(mp(25u, 1u), 1.0, 6.0);
     let p_rotation   = mp(25u, 2u);
-    let p_runes_f    = clamp(mp(25u, 3u), 1.0, 32.0);
+    let p_runes_f    = floor(clamp(mp(25u, 3u), 1.0, 32.0) + 0.5);
     let p_pulse      = max(mp(25u, 4u), 0.0);
     let p_brightness = max(mp(25u, 5u), 0.0);
     let p_beam       = max(mp(25u, 6u), 0.0);
@@ -2593,7 +2604,7 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     let dist = length(pc) * 2.0;
     let angle = atan2(pc.y, pc.x);
 
-    let disk = smoothstep(1.0, 0.95, dist);
+    let disk = smoothstep(0.98, 0.88, dist);
 
     let rings_n = floor(p_rings_f + 0.5);
     let ring_phase = dist * rings_n;
@@ -2602,7 +2613,8 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
 
     let rotated_angle = angle + t * p_rotation;
     let rune_phase = (rotated_angle / TAU + 0.5) * p_runes_f;
-    let rune_id = floor(rune_phase);
+    // Counted round the circle, so the one across the angle's seam is still one rune
+    let rune_id = floor(rune_phase) - p_runes_f * floor(floor(rune_phase) / p_runes_f);
     let rune_f = fract(rune_phase);
     let rune_band = smoothstep(0.7, 0.62, dist) * smoothstep(0.55, 0.62, dist);
     let rune_seed = hash11(rune_id);
@@ -2627,7 +2639,7 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     color += base_col * petal_v * 1.0;
     color += bright_col * center_glow * 1.5 * mid_pulse;
 
-    let halo = exp(-pow(dist - 0.95, 2.0) / 0.005) * 0.7 * p_glow;
+    let halo = exp(-pow(dist - 0.91, 2.0) / 0.004) * 0.7 * p_glow;
     color += base_col * halo;
 
     color *= p_brightness;
@@ -2642,7 +2654,7 @@ fn mat_summon(wp: vec3<f32>, n: vec3<f32>, ep: vec3<f32>, t: f32, uv: vec2<f32>)
     r.alpha = alpha;
     r.normal = n;
     r.is_emissive_only = true;
-    return r;
+    return as_light(r, 0.4);
 }
 
 // ── 26: Aura — radiant surrounding energy (volumetric) ──
@@ -2811,6 +2823,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         wn = normalize(vec3<f32>(wp.x * 0.3, wp.z * 0.3, wp.y * 0.3 + 0.5));
     } else {
         wn = raw_normal;
+    }
+
+    if is_landscape {
+        grain = wn;
+    } else {
+        grain = in.local_position;
+        grain_x = in.axis_x;
+        grain_y = in.axis_y;
     }
 
     // Time used for procedural animation. Defaults to the global

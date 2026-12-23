@@ -6,7 +6,7 @@
 use murakumo::{MATERIAL_COUNT, MATERIAL_NAMES, material_params};
 use wgpu::naga;
 
-const SHADER: &str = include_str!("../shaders/pbr_material.wgsl");
+const SHADER: &str = concat!(include_str!("../shaders/scenery.wgsl"), include_str!("../shaders/pbr_material.wgsl"));
 
 /// `fn <name>(` の本体 (次の行頭 `}` まで)。
 fn body(name: &str) -> &'static str {
