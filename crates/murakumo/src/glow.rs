@@ -4,7 +4,7 @@
 //! 16bit 浮動小数の面に足し込み、 強い光ほど広くにじませてから、 フィルムのように
 //! 頭打ちにする。 使い方は [`EmberPass`](crate::EmberPass)。
 
-const SHADER_SRC: &str = include_str!("../shaders/glow.wgsl");
+const SHADER_SRC: &str = concat!(include_str!("../shaders/srgb.wgsl"), include_str!("../shaders/glow.wgsl"));
 /// 光を貯める面の形式。
 pub const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// にじみの段数。 1 段で半径が倍になる。
@@ -271,7 +271,8 @@ impl GlowPass {
     }
 }
 
-fn begin_pass<'e>(
+/// 1 枚の面だけに描く pass を開く。
+pub(crate) fn begin_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,

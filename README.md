@@ -40,6 +40,9 @@ murakumo = { git = "https://github.com/Mutafika/murakumo", rev = "<commit-hash>"
   粒は `core` でまぶしい芯と色の濃い縁に、 `streak_s` で自分の色の光の筋を引くようになる。
   火の粉は `hold` が 0 なら炭のように赤く沈み、 1 なら色を保って薄れる。
   花火や溶接のような「光っている物」はこちら。
+- `SoapPass` — シャボン玉。 膜の厚さから光の干渉の色を求め、 窓と空を表と裏の膜に映す。
+  `thickness` を下げていくと色が消えて透明になり、 `popped_s` を進めると穴が広がって
+  飛沫になる。 1 個が 1 枚の板なので数百個でも軽い。
 
 ## Local Development
 

@@ -3,7 +3,7 @@
 //! シェーダは実行時まで検証されないので、 これが無いと wgpu / seimei を上げた時の
 //! 食い違いが「起動したら真っ黒」として出てくる。 GPU の無い環境では何もせず通す。
 
-use murakumo::{EmberPass, Emitter, GlowPass, LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, Spark, SparkPass};
+use murakumo::{EmberPass, Emitter, GlowPass, LayerInstance, MATERIAL_COUNT, MATERIAL_NAMES, MaterialDraw, MaterialPass, SoapBubble, SoapPass, Spark, SparkPass};
 use std::sync::{Arc, LazyLock, Mutex};
 
 const N: u32 = 128;
@@ -716,4 +716,80 @@ fn 色を保つ火の粉は赤く沈まない() {
     let (coal, flame) = (sum(0.0), sum(1.0));
     assert!(coal[0] * 4 > coal[2] * 5, "冷めると赤い {coal:?}");
     assert!(flame[0].abs_diff(flame[2]) * 50 < flame[0], "色が変わらない {flame:?}");
+}
+
+/// シャボン玉を描く。 カメラは [`camera`] と同じ。
+fn soap(gpu: &Gpu, format: wgpu::TextureFormat, bubbles: &[SoapBubble]) -> Vec<[u8; 4]> {
+    let mut pass = SoapPass::new(&gpu.device, format, Some(DEPTH));
+    let eye = camera().1;
+    let view = glam::Mat4::look_at_rh(eye, glam::Vec3::ZERO, glam::Vec3::Y).to_cols_array_2d();
+    let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 1.0, 0.1, 100.0).to_cols_array_2d();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pass.draw(&gpu.device, &gpu.queue, &mut encoder, view, proj, (N, N), bubbles);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw_to(format, |rp| pass.composite(rp))
+}
+
+fn soap_bubble() -> SoapBubble {
+    SoapBubble { radius: 1.2, seed: 7, age: 1.0, ..Default::default() }
+}
+
+/// 中心からの距離 (world 単位) が `range` の画素。
+fn ring(img: &[[u8; 4]], range: std::ops::Range<f32>) -> Vec<[u8; 4]> {
+    let world = |i: u32| (i as f32 + 0.5) / N as f32 * 4.0 - 2.0;
+    let inside = |i: u32| range.contains(&world(i % N).hypot(world(i / N)));
+    img.iter().enumerate().filter(|(i, _)| inside(*i as u32)).map(|(_, p)| *p).collect()
+}
+
+fn mean(px: &[[u8; 4]], f: impl Fn(&[u8; 4]) -> f32) -> f32 {
+    px.iter().map(f).sum::<f32>() / px.len() as f32
+}
+
+#[test]
+fn シャボン玉は真ん中が透けて縁がはっきりする() {
+    let Some(gpu) = gpu() else { return };
+    let img = soap(&gpu, COLOR, &[soap_bubble()]);
+    let alpha = |range| mean(&ring(&img, range), |p| p[3] as f32);
+    let (middle, rim) = (alpha(0.0..0.5), alpha(1.12..1.18));
+    assert!(middle > 10.0 && rim > middle * 1.5, "真ん中 {middle} / 縁 {rim}");
+    assert_eq!(alpha(1.35..2.0), 0.0, "玉の外には何も描かない");
+}
+
+#[test]
+fn 膜の厚さで虹色になり_ごく薄いと透明になる() {
+    let Some(gpu) = gpu() else { return };
+    let film = |thickness| ring(&soap(&gpu, COLOR, &[SoapBubble { thickness, ..soap_bubble() }]), 0.0..1.0);
+    // 赤・緑・青のそれぞれが一番強い画素の割合。
+    let share = |px: &[[u8; 4]]| [0, 1, 2].map(|c| mean(px, |p| (0..3).all(|o| o == c || p[c] > p[o]) as u8 as f32));
+    let rainbow = share(&film(700.0));
+    assert!(rainbow.iter().all(|&s| s > 0.08), "どの色も現れる {rainbow:?}");
+    let alpha = |thickness| mean(&film(thickness), |p| p[3] as f32);
+    let (thick, bare) = (alpha(700.0), alpha(8.0));
+    assert!(bare < thick * 0.4, "濃さ 700nm: {thick} / 8nm: {bare}");
+}
+
+#[test]
+fn シャボン玉が重なっても明るい背景が黒ずまない() {
+    let Some(gpu) = gpu() else { return };
+    const PAPER: f32 = 238.0;
+    let stack: Vec<_> = (0..4).map(|i| SoapBubble { seed: i, ..soap_bubble() }).collect();
+    for format in [COLOR, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        let img = soap(&gpu, format, &stack);
+        let over = mean(&ring(&img, 0.0..0.8), |p| {
+            *p[..3].iter().max().unwrap() as f32 + PAPER * (1.0 - p[3] as f32 / 255.0)
+        });
+        assert!(over > PAPER - 6.0, "{format:?}: 重なった所の明るさ {over}");
+    }
+}
+
+#[test]
+fn シャボン玉は割れると飛沫になって消える() {
+    let Some(gpu) = gpu() else { return };
+    let at = |popped_s| soap(&gpu, COLOR, &[SoapBubble { popped_s, ..soap_bubble() }]);
+    let film = |img: &[[u8; 4]]| ring(img, 0.0..1.2).iter().filter(|p| p[3] > 8).count();
+    let (whole, tearing, burst) = (at(-1.0), at(0.035), at(0.15));
+    assert!(film(&tearing) * 10 < film(&whole) * 9, "穴が開く {} → {}", film(&whole), film(&tearing));
+    assert!(film(&burst) * 5 < film(&whole), "膜は残らない {}", film(&burst));
+    assert!(ring(&burst, 1.3..2.8).iter().any(|p| p[3] > 8), "飛沫が外へ飛ぶ");
+    assert_eq!(at(SoapBubble::GONE_S).iter().filter(|p| p[3] > 0).count(), 0, "最後は何も残らない");
 }

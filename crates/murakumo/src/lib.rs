@@ -17,6 +17,7 @@ pub mod ember;
 pub mod glow;
 pub mod pass;
 pub mod params;
+pub mod soap;
 pub mod spark;
 
 pub use materials::Material;
@@ -27,4 +28,5 @@ pub use pass::{
 pub use params::{ParamSpec, PARAMS_PER_MATERIAL, material_params, default_values};
 pub use ember::{EmberPass, Emitter};
 pub use glow::GlowPass;
+pub use soap::{SoapBubble, SoapPass};
 pub use spark::{Spark, SparkPass};
