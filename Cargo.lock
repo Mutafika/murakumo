@@ -2707,8 +2707,8 @@ dependencies = [
 
 [[package]]
 name = "seimei"
-version = "0.6.0"
-source = "git+https://github.com/Mutafika/seimei?tag=v0.6.0#7d9f1e2207a08a27bbb08c1d289552e386c1da58"
+version = "0.6.1"
+source = "git+https://github.com/Mutafika/seimei?tag=v0.6.1#d31eb4043f376b36df131eba10f47f8a8c47d808"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2723,8 +2723,8 @@ dependencies = [
 
 [[package]]
 name = "seimei-math"
-version = "0.6.0"
-source = "git+https://github.com/Mutafika/seimei?tag=v0.6.0#7d9f1e2207a08a27bbb08c1d289552e386c1da58"
+version = "0.6.1"
+source = "git+https://github.com/Mutafika/seimei?tag=v0.6.1#d31eb4043f376b36df131eba10f47f8a8c47d808"
 dependencies = [
  "glam",
  "serde",
