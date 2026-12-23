@@ -10,3 +10,6 @@ Thumbs.db
 
 # Claude Code
 .claude/scheduled_tasks.lock
+
+# sinfo (sf) の履歴と blob
+.sinfo/
