@@ -532,6 +532,10 @@ fn 初期容量を超えても全部描く() {
 fn fireworks(gpu: &Gpu, format: wgpu::TextureFormat, bloom: f32, emitters: &[Emitter]) -> Vec<[u8; 4]> {
     let mut glow = GlowPass::new(&gpu.device, format, Some(DEPTH));
     glow.set_bloom(bloom);
+    develop(gpu, format, glow, emitters)
+}
+
+fn develop(gpu: &Gpu, format: wgpu::TextureFormat, mut glow: GlowPass, emitters: &[Emitter]) -> Vec<[u8; 4]> {
     let mut embers = EmberPass::new(&gpu.device);
     let (view_proj, _) = camera();
     // view は回転を含まないので、 射影の [1][1] は view_proj からそのまま取れる。
@@ -560,6 +564,21 @@ fn 重なった光は足されて白へ寄る() {
     let (a, b) = (at(&one, 0.0, 0.0), at(&many, 0.0, 0.0));
     assert!(a[0] > 120 && a[1] < a[0] / 2, "1 つなら赤い {a:?}");
     assert!(b[0] > 250 && b[1] > 200 && b[2] > 200, "重なれば白く飛ぶ {b:?}");
+}
+
+#[test]
+fn 白へ寄る度合いを下げると_明るくても色が残る() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |whiten| {
+        let mut glow = GlowPass::new(&gpu.device, COLOR, Some(DEPTH));
+        glow.set_bloom(0.0);
+        glow.set_whiten(whiten);
+        at(&develop(&gpu, COLOR, glow, &[still([1.0, 0.1, 0.05]); 30]), 0.0, 0.0)
+    };
+    let [none, half, full] = [0.0, 0.5, 1.0].map(shot);
+    assert!(none[0] > 250 && half[0] > 250 && full[0] > 250, "明るさは変わらない {none:?} {half:?} {full:?}");
+    assert!(none[1] < 110, "0 なら赤いまま {none:?}");
+    assert!(none[1] + 20 < half[1] && half[1] + 20 < full[1], "上げるほど白い {none:?} {half:?} {full:?}");
 }
 
 #[test]

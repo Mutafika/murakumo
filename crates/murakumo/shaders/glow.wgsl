@@ -3,6 +3,8 @@
 struct Params {
     // x = にじみの強さ, y = 露出, z = 下を隠す量, w = 描画先が sRGB 形式なら 1
     v: vec4<f32>,
+    // x = 強い光が白へ寄る度合い (0..1)
+    w: vec4<f32>,
 };
 
 @group(0) @binding(0) var samp: sampler;
@@ -15,8 +17,10 @@ const SPREAD: f32 = 0.82;
 /// これより明るい所から、 色を失って白へ寄る。
 const WHITEN_FROM: f32 = 3.0;
 const WHITEN_FULL: f32 = 24.0;
-/// 明るくしても元の色合いを保つ割合。 残りは成分ごとに頭打ちにするので白へ寄る。
-const HUE_KEEP: f32 = 0.55;
+/// 白へ寄る度合いが 1 の時に、 成分ごとに頭打ちにする (= 明るいほど白へ寄る) 割合と、
+/// とても強い光をさらに白で塗る割合。 残りは元の色合いを保つ。
+const CHANNEL_CLIP: f32 = 0.45;
+const WHITE_OUT: f32 = 0.75;
 
 struct Screen {
     @builtin(position) clip: vec4<f32>,
@@ -77,8 +81,9 @@ fn fs_composite(in: Screen) -> @location(0) vec4<f32> {
     // フィルムのように、 明るい所ほどゆるやかに頭打ちにし、 強い光は白へ寄せる。
     let peak = max3(light);
     let level = 1.0 - exp(-peak);
-    var c = mix(vec3<f32>(1.0) - exp(-light), light * (level / max(peak, 1e-6)), HUE_KEEP);
-    c = mix(c, vec3<f32>(level), 0.75 * smoothstep(WHITEN_FROM, WHITEN_FULL, peak));
+    let whiten = params.w.x;
+    var c = mix(light * (level / max(peak, 1e-6)), vec3<f32>(1.0) - exp(-light), CHANNEL_CLIP * whiten);
+    c = mix(c, vec3<f32>(level), WHITE_OUT * whiten * smoothstep(WHITEN_FROM, WHITEN_FULL, peak));
 
     // 広いにじみが 8bit の段々 (輪) にならないよう、 半階調だけ散らす。
     let n = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715))));

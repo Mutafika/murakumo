@@ -17,6 +17,8 @@ struct Params {
     exposure: f32,
     coverage: f32,
     srgb: f32,
+    whiten: f32,
+    _pad: [f32; 3],
 }
 
 /// 大きさに合わせて作り直す面一式。
@@ -147,6 +149,8 @@ impl GlowPass {
                 exposure: 1.0,
                 coverage: 1.0,
                 srgb: if color_format.is_srgb() { 1.0 } else { 0.0 },
+                whiten: 1.0,
+                _pad: [0.0; 3],
             },
             targets: None,
         }
@@ -160,6 +164,12 @@ impl GlowPass {
     /// 現像の明るさ。
     pub fn set_exposure(&mut self, exposure: f32) {
         self.params.exposure = exposure.max(0.0);
+    }
+
+    /// 強い光がどれだけ色を失って白へ寄るか (0 = 明るくても元の色のまま、 1 = 写真の
+    /// ように白く飛ぶ)。 違う色が重なって白くなる分は変わらない。
+    pub fn set_whiten(&mut self, whiten: f32) {
+        self.params.whiten = whiten.clamp(0.0, 1.0);
     }
 
     /// 光の明るさに応じて下をどれだけ隠すか (0 = 純粋な加算、 1 = 明るさと同じだけ)。
