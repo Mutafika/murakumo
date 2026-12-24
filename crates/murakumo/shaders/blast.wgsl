@@ -39,19 +39,8 @@ fn vs_main(
     return out;
 }
 
-@group(1) @binding(0) var billow: texture_3d<f32>;
-@group(1) @binding(1) var samp: sampler;
-
-/// 凹凸の表の一辺に並ぶこぶの数。
-const CELLS: f32 = 8.0;
-/// 細かい凹凸は、 向きを変えて縮めた同じ表を重ねる。
-const FINER: f32 = 4.3;
+/// 細かい凹凸の深さ。
 const FINER_AMP: f32 = 0.27;
-const TWIST: mat3x3<f32> = mat3x3<f32>(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);
-
-fn table(q: vec3<f32>) -> vec2<f32> {
-    return textureSampleLevel(billow, samp, q / CELLS, 0.0).xy;
-}
 
 /// 塊の縁の位置。 外なら `dense` が 0。
 fn density(edge: f32, r: f32, worn: f32) -> f32 {
@@ -79,8 +68,7 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
     let drift = vec3<f32>(in.seed, in.seed * 0.37 - in.state.w, in.seed * 0.71);
     let tear_drift = vec3<f32>(in.seed * 1.3, -in.state.w * 0.6, 5.0);
 
-    // 刻みの縞を散らす。
-    let grain = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
+    let grain = grain_at(in.clip.xy);
     var light = vec3<f32>(0.0);
     var clear = 1.0;
     for (var i = 0; i < STEPS; i++) {
@@ -114,25 +102,4 @@ fn fs_main(in: Varying) -> @location(0) vec4<f32> {
     let solid = 1.0 - clear;
     if solid <= 0.002 { discard; }
     return vec4<f32>(light, solid);
-}
-
-struct Screen {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_composite(@builtin(vertex_index) vi: u32) -> Screen {
-    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
-    return Screen(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
-}
-
-@group(1) @binding(2) var small: texture_2d<f32>;
-
-/// 小さく描いた絵を、 なめらかに引き伸ばして重ねる。
-@fragment
-fn fs_composite(in: Screen) -> @location(0) vec4<f32> {
-    let c = textureSampleLevel(small, samp, in.uv, 0.0);
-    if c.a <= 0.0 { discard; }
-    return c;
 }

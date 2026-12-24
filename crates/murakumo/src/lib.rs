@@ -14,6 +14,7 @@
 pub mod blast;
 pub mod bolt;
 mod gpu;
+pub mod flame;
 pub mod liquid;
 pub mod materials;
 pub mod effect;
@@ -23,6 +24,9 @@ pub mod pass;
 pub mod params;
 pub mod soap;
 pub mod spark;
+pub mod twister;
+pub mod vapor;
+mod volume;
 
 pub use materials::Material;
 pub use pass::{
@@ -37,3 +41,6 @@ pub use glow::GlowPass;
 pub use liquid::{Drop, LiquidPass, Ripple};
 pub use soap::{SoapBubble, SoapPass};
 pub use spark::{Spark, SparkPass};
+pub use flame::{Flame, FlamePass};
+pub use twister::{Debris, Twister, TwisterPass};
+pub use vapor::{Lobe, Vapor, VaporPass, MAX_LOBES};

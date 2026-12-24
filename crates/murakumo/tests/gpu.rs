@@ -4,8 +4,10 @@
 //! 食い違いが「起動したら真っ黒」として出てくる。 GPU の無い環境では何もせず通す。
 
 use murakumo::{
-    Blast, BlastPass, BoltPass, BoltSegment, Drop, EmberPass, Emitter, GlowPass, LayerInstance, LiquidPass, MaterialDraw,
-    MaterialPass, Ripple, SoapBubble, SoapPass, Spark, SparkPass, MATERIAL_COUNT, MATERIAL_NAMES,
+    Blast, BlastPass, BoltPass, BoltSegment, Debris, Drop, EmberPass, Emitter, Flame, FlamePass, GlowPass, LayerInstance, LiquidPass,
+    Lobe, MaterialDraw,
+    MaterialPass, Ripple, SoapBubble, SoapPass, Spark, SparkPass, Twister,
+    TwisterPass, Vapor, VaporPass, MATERIAL_COUNT, MATERIAL_NAMES, MAX_LOBES,
 };
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -967,7 +969,10 @@ fn 煙が無い所では花火の絵は変わらない() {
 }
 
 fn liquid(gpu: &Gpu, format: wgpu::TextureFormat, drops: &[Drop], ripples: &[Ripple]) -> Vec<[u8; 4]> {
-    let mut pass = LiquidPass::new(&gpu.device, format, Some(DEPTH));
+    splash(gpu, LiquidPass::new(&gpu.device, format, Some(DEPTH)), format, drops, ripples)
+}
+
+fn splash(gpu: &Gpu, mut pass: LiquidPass, format: wgpu::TextureFormat, drops: &[Drop], ripples: &[Ripple]) -> Vec<[u8; 4]> {
     let view_proj = camera().0;
     pass.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -1017,4 +1022,228 @@ fn 水は描画先が_srgb_形式でも同じ色に見える() {
     let (plain, srgb) = (liquid(&gpu, COLOR, &drops, &[]), liquid(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, &drops, &[]));
     let worst = plain.iter().zip(&srgb).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y))).max();
     assert!(worst.unwrap() <= 3, "{worst:?}");
+}
+
+fn storm_cloud(gpu: &Gpu, format: wgpu::TextureFormat, twister: Twister, behind: &[Debris], front: &[Debris]) -> Vec<[u8; 4]> {
+    let mut pass = TwisterPass::new(&gpu.device, format, Some(DEPTH));
+    let view_proj = camera().0;
+    pass.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pass.draw(&gpu.device, &gpu.queue, &mut encoder, (N, N), &[twister], behind, front);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw_to(format, |rp| pass.composite(rp))
+}
+
+fn twister() -> Twister {
+    Twister {
+        base: [0.0, -1.6, 0.0],
+        height: 3.2,
+        radius: 0.9,
+        grown: 1.0,
+        density: 1.0,
+        turns: 1.0,
+        dust: [0.4, 0.27, 0.15],
+        smoke: [0.45; 3],
+        ..Default::default()
+    }
+}
+
+/// 高さ `y` の横 1 列で、 下を隠している画素の数。
+fn covered(img: &[[u8; 4]], y: f32) -> usize {
+    let xs = (0..N).map(|i| (i as f32 / N as f32 - 0.5) * 4.0);
+    xs.filter(|x| at(img, *x, y)[3] > 90).count()
+}
+
+#[test]
+fn 竜巻は根元が細く上が太く_回ると絵が変わる() {
+    let Some(gpu) = gpu() else { return };
+    let img = storm_cloud(&gpu, COLOR, twister(), &[], &[]);
+    let (low, high) = (covered(&img, -0.7), covered(&img, 0.7));
+    assert!(low > 0 && high > low * 3 / 2, "下 {low} / 上 {high}");
+    let turned = storm_cloud(&gpu, COLOR, Twister { turns: 1.25, ..twister() }, &[], &[]);
+    let changed = img.iter().zip(&turned).filter(|(a, b)| a[0].abs_diff(b[0]) > 8).count();
+    assert!(changed * 4 > lit(&img), "回っている {changed} / {}", lit(&img));
+}
+
+#[test]
+fn 竜巻は地面から伸びて_足元から離れて消える() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |grown, worn| storm_cloud(&gpu, COLOR, Twister { grown, worn, ..twister() }, &[], &[]);
+    let young = shot(0.4, 0.0);
+    assert!(covered(&young, -1.2) > 0 && covered(&young, 0.7) == 0, "まだ上までは無い");
+    let leaving = shot(1.0, 0.55);
+    assert!(covered(&leaving, -0.9) == 0 && covered(&leaving, 0.7) > 0, "足元が先に消える");
+    assert_eq!(lit(&shot(1.0, 1.0)), 0, "最後は何も残らない");
+}
+
+#[test]
+fn 奥の破片は漏斗に隠れ_手前の破片は見える() {
+    let Some(gpu) = gpu() else { return };
+    let t = twister();
+    // 色は赤だけ。 漏斗は灰色なので、 赤が残るかで見分ける。
+    let (center, _) = t.around(0.62, 0.25, 0.0);
+    let chunk = Debris { center, width: 0.12, along: [0.12, 0.0, 0.0], color: [0.8, 0.0, 0.0], opacity: 1.0, ..Default::default() };
+    let red = |img: &[[u8; 4]]| {
+        let p = at(img, center[0], center[1]);
+        p[0] as i32 - p[2] as i32
+    };
+    let (behind, front) = (storm_cloud(&gpu, COLOR, t, &[chunk], &[]), storm_cloud(&gpu, COLOR, t, &[], &[chunk]));
+    assert!(red(&front) > 150 && red(&behind) < 80, "手前 {} / 奥 {}", red(&front), red(&behind));
+}
+
+#[test]
+fn 竜巻の破片の置き場所は_描かれた漏斗と合っている() {
+    let Some(gpu) = gpu() else { return };
+    for (sway, seed) in [(0.0, 0.0), (1.4, 2.0), (3.0, 5.0)] {
+        let t = Twister { sway, seed, ..twister() };
+        let img = storm_cloud(&gpu, COLOR, t, &[], &[]);
+        for h in [0.35, 0.55] {
+            // 真横に置いた時の左右の端。 漏斗は内側に見えて、 外側には無い。
+            let spot = |turn, out| t.around(h, turn, out).0;
+            let alpha = |p: [f32; 3]| at(&img, p[0], p[1])[3];
+            assert!(alpha(spot(0.0, 0.0)) > 120, "真ん中 h={h} sway={sway}");
+            assert!(alpha(spot(0.0, 1.8)) < 60 && alpha(spot(0.5, 1.8)) < 60, "外側 h={h} sway={sway}");
+        }
+    }
+}
+
+#[test]
+fn 竜巻は描画先が_srgb_形式でも同じ色に見える() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |format| storm_cloud(&gpu, format, twister(), &[], &[]);
+    let (plain, srgb) = (shot(COLOR), shot(COLOR.add_srgb_suffix()));
+    let worst = plain.iter().zip(&srgb).map(|(a, b)| a[0].abs_diff(b[0]).max(a[3].abs_diff(b[3]))).max();
+    assert!(worst <= Some(3), "{worst:?}");
+}
+
+fn burning(gpu: &Gpu, flame: Flame) -> Vec<[u8; 4]> {
+    let mut pass = FlamePass::new(&gpu.device);
+    let mut glow = GlowPass::new(&gpu.device, COLOR, Some(DEPTH));
+    glow.set_bloom(0.0);
+    let view_proj = camera().0;
+    pass.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pass.draw(&gpu.device, &gpu.queue, &mut encoder, (N, N), &[flame]);
+    pass.composite(&mut glow.begin(&gpu.device, &mut encoder, (N, N)));
+    glow.blur(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw(|rp| glow.composite(&gpu.queue, rp))
+}
+
+fn flame() -> Flame {
+    Flame {
+        base: [0.0, -1.6, 0.0],
+        height: 3.0,
+        radius: 0.8,
+        grown: 1.0,
+        rise: 2.0,
+        gain: 1.0,
+        hot: [1.0, 0.65, 0.2],
+        cool: [1.0, 0.15, 0.01],
+        ..Default::default()
+    }
+}
+
+/// 高さ `y` の横 1 列の、 明るさの合計。
+fn row(img: &[[u8; 4]], y: f32) -> u32 {
+    (0..N).map(|i| at(img, (i as f32 / N as f32 - 0.5) * 4.0, y)).map(|p| p[0] as u32).sum()
+}
+
+#[test]
+fn 炎は根元が太く_昇りながら形を変える() {
+    let Some(gpu) = gpu() else { return };
+    let img = burning(&gpu, flame());
+    assert!(row(&img, -1.0) > row(&img, 0.6) * 2, "下 {} / 上 {}", row(&img, -1.0), row(&img, 0.6));
+    let p = at(&img, 0.0, -1.0);
+    assert!(p[0] > 200 && p[0] > p[2] + 60, "炎の色 {p:?}");
+    let later = burning(&gpu, Flame { rise: 2.6, ..flame() });
+    let changed = img.iter().zip(&later).filter(|(a, b)| a[1].abs_diff(b[1]) > 12).count();
+    assert!(changed * 5 > lit(&img), "{changed} / {}", lit(&img));
+}
+
+#[test]
+fn 炎は下から伸び_根元から消える() {
+    let Some(gpu) = gpu() else { return };
+    let shot = |grown, worn| burning(&gpu, Flame { grown, worn, ..flame() });
+    let (young, full, dying) = (shot(0.35, 0.0), shot(1.0, 0.0), shot(1.0, 0.45));
+    assert!(row(&young, -1.3) > 0 && row(&young, 0.2) == 0, "まだ低い");
+    let kept = |y| row(&dying, y) as f32 / row(&full, y).max(1) as f32;
+    assert!(kept(-1.2) < 0.7, "根元が弱まる {}", kept(-1.2));
+    assert_eq!(lit(&shot(1.0, 1.0)), 0, "最後は何も残らない");
+}
+
+#[test]
+fn 筒の炎は真ん中が透けて縁が濃い() {
+    let Some(gpu) = gpu() else { return };
+    let light = |hollow| {
+        let img = burning(&gpu, Flame { hollow, radius: 1.0, ..flame() });
+        let column = |x: f32| (0..20).map(|i| at(&img, x, -1.2 + 0.05 * i as f32)[3] as u32).sum::<u32>();
+        // 舌の濃淡に左右されないよう、 幅を持たせて比べる (筒は上ほどすぼむ)。
+        let band = |xs: [f32; 4]| xs.iter().map(|&x| column(x)).sum::<u32>();
+        (band([-0.24, -0.08, 0.08, 0.24]), band([-0.88, -0.76, 0.76, 0.88]))
+    };
+    let ((middle, edge), (filled, _)) = (light(1.0), light(0.0));
+    assert!(middle * 3 < filled * 2, "中まで燃える炎より透ける {middle} / {filled}");
+    assert!(edge > middle, "縁 {edge} / 真ん中 {middle}");
+}
+
+fn vapor(gpu: &Gpu, format: wgpu::TextureFormat, body: Vapor) -> Vec<[u8; 4]> {
+    let mut pass = VaporPass::new(&gpu.device, format, Some(DEPTH));
+    let view_proj = camera().0;
+    pass.update_camera(&gpu.queue, view_proj.to_cols_array_2d(), view_proj.y_axis.y, (N, N));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pass.draw(&gpu.device, &gpu.queue, &mut encoder, (N, N), &[body]);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.draw_to(format, |rp| pass.composite(rp))
+}
+
+fn cloud() -> Vapor {
+    let mut lobes = [Lobe::default(); MAX_LOBES];
+    for (lobe, (x, y, radius)) in lobes.iter_mut().zip([(-0.8, 0.3, 0.6), (0.0, 0.5, 0.9), (0.8, 0.3, 0.6)]) {
+        *lobe = Lobe { at: [x, y], radius, density: 1.0 };
+    }
+    Vapor { base: [0.0, -0.5, 0.0], grain: 0.5, lit: [1.0; 3], shade: [0.2; 3], flat: 1.0, lobes, ..Default::default() }
+}
+
+#[test]
+fn 雲は上が明るく下が暗く_底が平ら() {
+    let Some(gpu) = gpu() else { return };
+    let img = vapor(&gpu, COLOR, cloud());
+    let bright = |y: f32| {
+        let row: Vec<_> = (0..24).map(|i| at(&img, -0.6 + 0.05 * i as f32, y)).filter(|p| p[3] > 200).collect();
+        assert!(!row.is_empty(), "{y} に雲がある");
+        mean(&row, |p| p[0] as f32)
+    };
+    assert!(bright(0.35) > bright(-0.25) + 25.0, "上 {} / 下 {}", bright(0.35), bright(-0.25));
+    assert_eq!(covered(&img, -0.8), 0, "底より下には無い");
+    assert!(covered(&vapor(&gpu, COLOR, Vapor { flat: 0.0, ..cloud() }), -0.8) > 0, "切らなければはみ出す");
+}
+
+#[test]
+fn 煙は崩れると千切れ_薄くすると消える() {
+    let Some(gpu) = gpu() else { return };
+    let solid = |body| vapor(&gpu, COLOR, body).iter().filter(|p| p[3] > 128).count();
+    let (whole, torn) = (solid(cloud()), solid(Vapor { worn: 0.6, ..cloud() }));
+    assert!(torn * 4 < whole * 3, "{whole} → {torn}");
+    assert_eq!(solid(Vapor { lobes: cloud().lobes.map(|l| Lobe { density: 0.0, ..l }), ..cloud() }), 0);
+}
+
+#[test]
+fn 雲は描画先が_srgb_形式でも同じ色に見える() {
+    let Some(gpu) = gpu() else { return };
+    let (plain, srgb) = (vapor(&gpu, COLOR, cloud()), vapor(&gpu, COLOR.add_srgb_suffix(), cloud()));
+    let worst = plain.iter().zip(&srgb).map(|(a, b)| a[0].abs_diff(b[0]).max(a[3].abs_diff(b[3]))).max();
+    assert!(worst <= Some(3), "{worst:?}");
+}
+
+#[test]
+fn 濃い液体は向こうが透けず_つやがある() {
+    let Some(gpu) = gpu() else { return };
+    let drop = Drop { radius: 0.9, tint: [0.3, 0.003, 0.004], opacity: 1.0, ..Default::default() };
+    let img = splash(&gpu, LiquidPass::thick(&gpu.device, COLOR, Some(DEPTH)), COLOR, &[drop], &[]);
+    let middle = at(&img, 0.0, 0.0);
+    assert!(middle[3] == 255 && middle[0] > 60 && middle[1] < 60, "透けない赤 {middle:?}");
+    assert!(img.iter().any(|p| p[1] > 150), "映り込みの白");
+    let clear = liquid(&gpu, COLOR, &[drop], &[]);
+    assert!(at(&clear, 0.0, 0.0)[3] < 120, "水は透ける");
 }

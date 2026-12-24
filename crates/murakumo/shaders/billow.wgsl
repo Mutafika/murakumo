@@ -1,8 +1,8 @@
 // 煙の凹凸を、 継ぎ目なく繰り返す立体の表に 1 度だけ作る。 毎画素で計算し直すと重い。
 
-/// 表の一辺。 ★blast.rs の `BILLOW_SIZE` と同じ値にする。
+/// 表の一辺。 ★volume.rs の `SIZE` と同じ値にする。
 const SIZE: f32 = 128.0;
-/// 表の一辺に並ぶ、 大きい方のこぶの数。 ★blast.wgsl の `CELLS` と同じ値にする。
+/// 表の一辺に並ぶ、 大きい方のこぶの数。 ★volume.wgsl の `CELLS` と同じ値にする。
 const CELLS: i32 = 8;
 
 @group(0) @binding(0) var table: texture_storage_3d<rgba8unorm, write>;

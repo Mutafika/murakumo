@@ -1,4 +1,4 @@
-//! LiquidPass — 水しぶき
+//! LiquidPass — 水しぶきと、 血や塗料のような濃いしぶき
 //!
 //! 粒を直に描かず、 「水がある度合い」をいったん専用の面に足し込んでから、 1 枚の水面と
 //! して陰影を付ける。 近い粒は自然につながって膜や糸になり、 離れると千切れて玉になる。
@@ -77,6 +77,24 @@ impl LiquidPass {
         color_format: wgpu::TextureFormat,
         depth_format: Option<wgpu::TextureFormat>,
     ) -> Self {
+        Self::shaded(device, color_format, depth_format, "fs_composite")
+    }
+
+    /// 血や塗料のように、 向こうが透けない濃い液体。 [`Drop::tint`] がそのまま液の色になる。
+    pub fn thick(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
+    ) -> Self {
+        Self::shaded(device, color_format, depth_format, "fs_composite_thick")
+    }
+
+    fn shaded(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
+        composite: &str,
+    ) -> Self {
         let shader = shader(device, "murakumo_liquid_shader", SHADER_SRC);
         let camera = ScreenCamera::new(device, color_format.is_srgb());
         let map = |binding| wgpu::BindGroupLayoutEntry {
@@ -106,7 +124,7 @@ impl LiquidPass {
             composite: Pipeline {
                 label: "murakumo_liquid_composite",
                 shader: &shader,
-                entries: ("vs_composite", "fs_composite"),
+                entries: ("vs_composite", composite),
                 layouts: &[&camera.layout, &read_layout],
                 instance: None,
                 targets: &[(color_format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)],
